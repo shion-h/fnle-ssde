@@ -10,6 +10,7 @@ from scipy.interpolate import CubicSpline
 from sbi.inference import SNLE
 from sbi.neural_nets.factory import likelihood_nn
 from .dynamics import Dynamics
+from .spline import use_fixed_shape_spline_context
 
 PathLike = Union[str, Path]
 
@@ -34,7 +35,8 @@ class NLEEstimator:
                  density_model: str = "nsf",
                  hidden_features: int = 50,
                  num_transforms: int = 5,
-                 num_bins: int = 10):
+                 num_bins: int = 10,
+                 use_fixed_shape_spline: bool = False):
         self.dynamics = dynamics
         self.device = device
         self.estimator = None
@@ -47,6 +49,7 @@ class NLEEstimator:
         self.hidden_features = int(hidden_features)
         self.num_transforms = int(num_transforms)
         self.num_bins = int(num_bins)
+        self.use_fixed_shape_spline = bool(use_fixed_shape_spline)
         
         if sampling_dist is None:
             self.sampling_dist = dist.MultivariateNormal(
@@ -496,6 +499,7 @@ class NLEEstimator:
                     "hidden_features": self.hidden_features,
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
+                    "use_fixed_shape_spline": self.use_fixed_shape_spline,
                     "n_params": n_params,
                     "ref_noize": ref_noize,
                     "max_n_steps": max_n_steps,
@@ -518,6 +522,7 @@ class NLEEstimator:
                     "hidden_features": self.hidden_features,
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
+                    "use_fixed_shape_spline": self.use_fixed_shape_spline,
                 },
                 "xt_data": getattr(self, "xt_data", None),
                 "ctx_data": getattr(self, "ctx_data", None),
@@ -543,6 +548,8 @@ class NLEEstimator:
             self.num_transforms = metadata["num_transforms"]
         if "num_bins" in metadata:
             self.num_bins = metadata["num_bins"]
+        if "use_fixed_shape_spline" in metadata:
+            self.use_fixed_shape_spline = bool(metadata["use_fixed_shape_spline"])
         self.cached_member_variables = cache.get("member_variables", {})
         self.xt_data = cache.get("xt_data")
         self.ctx_data = cache.get("ctx_data")
@@ -710,7 +717,8 @@ class NLEEstimator:
             raise ValueError("No trained estimator is available.")
         context = self._build_transition_context(theta, x_prev, n_steps)
         target = self._x_next_to_target(x_prev=x_prev, x_next=x_next, n_steps=n_steps)
-        log_prob = self.estimator.log_prob(target.unsqueeze(0), condition=context)
+        with use_fixed_shape_spline_context(self.use_fixed_shape_spline):
+            log_prob = self.estimator.log_prob(target.unsqueeze(0), condition=context)
         if self.target_type == "scaled_dx" and include_jacobian:
             D = x_next.shape[-1]
             scale = self._target_scale(n_steps, dtype=x_next.dtype, device=x_next.device).squeeze(-1)
