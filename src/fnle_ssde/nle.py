@@ -37,7 +37,8 @@ class NLEEstimator:
                  hidden_features: int = 50,
                  num_transforms: int = 5,
                  num_bins: int = 10,
-                 use_fixed_shape_spline: bool = False):
+                 use_fixed_shape_spline: bool = False,
+                 target_transform: Literal["none", "asinh"] = "none"):
         self.dynamics = dynamics
         self.device = device
         self.estimator = None
@@ -46,11 +47,16 @@ class NLEEstimator:
         self.target_type = target_type
         if self.target_type not in {"x_next", "scaled_dx"}:
             raise ValueError("target_type must be either 'x_next' or 'scaled_dx'.")
+        if target_transform not in {"none", "asinh"}:
+            raise ValueError("target_transform must be 'none' or 'asinh'.")
         self.density_model = density_model
         self.hidden_features = int(hidden_features)
         self.num_transforms = int(num_transforms)
         self.num_bins = int(num_bins)
         self.use_fixed_shape_spline = bool(use_fixed_shape_spline)
+        self.target_transform = target_transform
+        self.target_transform_center: torch.Tensor | None = None
+        self.target_transform_scale: torch.Tensor | None = None
         
         if sampling_dist is None:
             self.sampling_dist = dist.MultivariateNormal(
@@ -579,7 +585,15 @@ class NLEEstimator:
         # Train NLE
         print("Training NLE estimator...")
         start_time = time.time()
-        
+
+        if self.target_transform == "asinh":
+            self._fit_target_transform(xt_data)
+            train_xt = self._apply_target_transform(xt_data)
+            nn_kwargs = {"z_score_x": "none", "z_score_theta": "independent"}
+        else:
+            train_xt = xt_data
+            nn_kwargs = {}
+
         inf = SNLE(
             prior=context_prior,
             density_estimator=likelihood_nn(
@@ -587,13 +601,14 @@ class NLEEstimator:
                 hidden_features=self.hidden_features,
                 num_transforms=self.num_transforms,
                 num_bins=self.num_bins,
+                **nn_kwargs,
             ),
             device=self.device,
             show_progress_bars=True
         )
         
         self.estimator = inf.append_simulations(
-            theta=ctx_data, x=xt_data
+            theta=ctx_data, x=train_xt
         ).train(
             training_batch_size=batch_size,
             learning_rate=lr,
@@ -651,6 +666,17 @@ class NLEEstimator:
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
                     "use_fixed_shape_spline": self.use_fixed_shape_spline,
+                    "target_transform": self.target_transform,
+                    "target_transform_center": (
+                        self.target_transform_center.detach().cpu()
+                        if self.target_transform_center is not None
+                        else None
+                    ),
+                    "target_transform_scale": (
+                        self.target_transform_scale.detach().cpu()
+                        if self.target_transform_scale is not None
+                        else None
+                    ),
                     "n_params": n_params,
                     "ref_noize": ref_noize,
                     "max_n_steps": max_n_steps,
@@ -674,6 +700,17 @@ class NLEEstimator:
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
                     "use_fixed_shape_spline": self.use_fixed_shape_spline,
+                    "target_transform": self.target_transform,
+                    "target_transform_center": (
+                        self.target_transform_center.detach().cpu()
+                        if self.target_transform_center is not None
+                        else None
+                    ),
+                    "target_transform_scale": (
+                        self.target_transform_scale.detach().cpu()
+                        if self.target_transform_scale is not None
+                        else None
+                    ),
                 },
                 "xt_data": getattr(self, "xt_data", None),
                 "ctx_data": getattr(self, "ctx_data", None),
@@ -701,6 +738,11 @@ class NLEEstimator:
             self.num_bins = metadata["num_bins"]
         if "use_fixed_shape_spline" in metadata:
             self.use_fixed_shape_spline = bool(metadata["use_fixed_shape_spline"])
+        self.target_transform = metadata.get("target_transform", "none")
+        center = metadata.get("target_transform_center")
+        scale = metadata.get("target_transform_scale")
+        self.target_transform_center = center.to(self.device) if center is not None else None
+        self.target_transform_scale = scale.to(self.device) if scale is not None else None
         self.cached_member_variables = cache.get("member_variables", {})
         self.xt_data = cache.get("xt_data")
         self.ctx_data = cache.get("ctx_data")
@@ -849,6 +891,42 @@ class NLEEstimator:
         n_steps_tensor = torch.broadcast_to(n_steps_tensor, batch_shape)
         return torch.cat([context, n_steps_tensor.unsqueeze(-1)], dim=-1)
 
+    def _fit_target_transform(self, target: torch.Tensor) -> None:
+        """Fit per-dimension robust median and 68%-interval half-width for asinh compression."""
+        med = target.median(dim=0).values
+        q_lo = torch.quantile(target, 0.15865525, dim=0)
+        q_hi = torch.quantile(target, 0.84134475, dim=0)
+        scale = ((q_hi - q_lo) * 0.5).clamp_min(1e-4)
+        self.target_transform_center = med.detach().to(self.device)
+        self.target_transform_scale = scale.detach().to(self.device)
+
+    def _apply_target_transform(self, target: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return target
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=target.device, dtype=target.dtype)
+        scale = self.target_transform_scale.to(device=target.device, dtype=target.dtype)
+        return torch.asinh((target - center) / scale)
+
+    def _invert_target_transform(self, transformed: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return transformed
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=transformed.device, dtype=transformed.dtype)
+        scale = self.target_transform_scale.to(device=transformed.device, dtype=transformed.dtype)
+        return center + scale * torch.sinh(transformed)
+
+    def _target_transform_log_abs_det_jacobian(self, target: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return torch.zeros(target.shape[:-1], device=target.device, dtype=target.dtype)
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=target.device, dtype=target.dtype)
+        scale = self.target_transform_scale.to(device=target.device, dtype=target.dtype)
+        return -0.5 * torch.log(scale.square() + (target - center).square()).sum(dim=-1)
+
     def transition_log_prob(
             self,
             x_next: torch.Tensor,
@@ -868,12 +946,16 @@ class NLEEstimator:
             raise ValueError("No trained estimator is available.")
         context = self._build_transition_context(theta, x_prev, n_steps)
         target = self._x_next_to_target(x_prev=x_prev, x_next=x_next, n_steps=n_steps)
+        estimator_target = self._apply_target_transform(target)
         with use_fixed_shape_spline_context(self.use_fixed_shape_spline):
-            log_prob = self.estimator.log_prob(target.unsqueeze(0), condition=context)
-        if self.target_type == "scaled_dx" and include_jacobian:
-            D = x_next.shape[-1]
-            scale = self._target_scale(n_steps, dtype=x_next.dtype, device=x_next.device).squeeze(-1)
-            log_prob = log_prob - D * torch.log(scale)
+            log_prob = self.estimator.log_prob(estimator_target.unsqueeze(0), condition=context)
+        if include_jacobian:
+            if self.target_transform != "none":
+                log_prob = log_prob + self._target_transform_log_abs_det_jacobian(target)
+            if self.target_type == "scaled_dx":
+                D = x_next.shape[-1]
+                scale = self._target_scale(n_steps, dtype=x_next.dtype, device=x_next.device).squeeze(-1)
+                log_prob = log_prob - D * torch.log(scale)
         return log_prob
 
     def sample_transition(
@@ -887,4 +969,5 @@ class NLEEstimator:
             raise ValueError("No trained estimator is available.")
         context = self._build_transition_context(theta, x_prev, n_steps)
         target_sample = self.estimator.sample((1,), condition=context)[0]
+        target_sample = self._invert_target_transform(target_sample)
         return self._target_to_x_next(x_prev=x_prev, target_sample=target_sample, n_steps=n_steps)

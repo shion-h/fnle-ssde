@@ -1,6 +1,8 @@
 """Unit tests for modular FNLE improvements."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 from sbi.inference import SNLE
@@ -90,6 +92,60 @@ class TestFNLEImprovements(unittest.TestCase):
         self.assertLessEqual(float(steps.max()), 100.0)
         # Log-continuous must produce non-integer fractional step counts
         self.assertTrue(torch.any((steps - steps.floor()) > 1e-3))
+
+    def test_asinh_target_transform_jacobian_and_save_load(self):
+        torch.manual_seed(0)
+        dyn = LotkaVolterraDynamics(dt=0.01, device="cpu", state_upper_bound=1e4)
+        nle = NLEEstimator(
+            dyn, device="cpu", target_type="scaled_dx",
+            hidden_features=16, num_transforms=2, num_bins=5,
+            target_transform="asinh",
+        )
+        nle.target_transform_center = torch.tensor([0.2, -0.4], dtype=torch.float64)
+        nle.target_transform_scale = torch.tensor([1.3, 0.7], dtype=torch.float64)
+        r = torch.tensor([[3.5, -6.2], [0.1, 0.2]], dtype=torch.float64, requires_grad=True)
+        u = nle._apply_target_transform(r)
+        torch.testing.assert_close(nle._invert_target_transform(u), r, rtol=1e-10, atol=1e-10)
+        exact_jac = nle._target_transform_log_abs_det_jacobian(r)
+        grads = torch.stack(
+            [torch.autograd.grad(u[:, i].sum(), r, retain_graph=True)[0][:, i] for i in range(2)],
+            dim=-1,
+        )
+        torch.testing.assert_close(exact_jac, grads.abs().log().sum(dim=-1), rtol=1e-10, atol=1e-10)
+
+        # End-to-end tiny train + save/load roundtrip
+        prior = torch.distributions.Independent(
+            torch.distributions.Uniform(
+                torch.tensor([0.4, 0.3, 0.4, 0.2, 0.05, 0.05]).log(),
+                torch.tensor([1.1, 1.0, 0.9, 0.8, 0.2, 0.2]).log(),
+            ),
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "asinh_model.pt"
+            nle_tr = NLEEstimator(
+                dyn, sampling_dist=prior, device="cpu", model_cache_path=ckpt,
+                target_type="scaled_dx", hidden_features=16, num_transforms=2, num_bins=5,
+                target_transform="asinh",
+            )
+            x_ref = torch.linspace(0.9, 1.5, 10).unsqueeze(-1).repeat(1, 2)
+            nle_tr.train(
+                x_ref=x_ref, n_params=64, ref_noize=0.05, max_n_steps=20,
+                samples_per_theta=1, batch_size=32, lr=1e-3, epochs=2,
+                step_sampling="log_continuous", vectorized_generation=True,
+            )
+            reloaded = NLEEstimator(dyn, device="cpu", model_cache_path=ckpt)
+            self.assertEqual(reloaded.target_transform, "asinh")
+            x_prev = torch.ones(4, 2)
+            x_next = torch.ones(4, 2) * 1.1
+            theta = prior.sample((4,))
+            n_steps = torch.ones(4) * 5.0
+            with torch.no_grad():
+                lp1 = nle_tr.transition_log_prob(x_next, theta=theta, x_prev=x_prev, n_steps=n_steps)
+                lp2 = reloaded.transition_log_prob(x_next, theta=theta, x_prev=x_prev, n_steps=n_steps)
+                samp = reloaded.sample_transition(theta=theta, x_prev=x_prev, n_steps=n_steps)
+            torch.testing.assert_close(lp1, lp2, rtol=1e-6, atol=1e-6)
+            self.assertTrue(torch.isfinite(samp).all())
 
 
 if __name__ == "__main__":
