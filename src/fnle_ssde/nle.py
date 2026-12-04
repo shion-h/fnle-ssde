@@ -1,3 +1,4 @@
+import math
 import time
 import warnings
 from pathlib import Path
@@ -169,6 +170,9 @@ class NLEEstimator:
             state_clamp_bounds: tuple[float | None, float | None] | None = (0.0, 1e4),
             noisy_init_strategy: Literal["clamp", "resample"] = "clamp",
             max_noisy_init_attempts: int = 1000,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"] = "uniform",
+            vectorized: bool = False,
+            vectorized_batch_size: int = 32768,
             ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Generate complete training dataset.
@@ -178,13 +182,18 @@ class NLEEstimator:
             x_ref: Reference trajectories for training
             ref_noize: Noise level for initial conditions
             max_n_steps: If None, simulate one step and do not condition on n_steps.
-                If an int, sample n_steps uniformly from 1..max_n_steps and append
-                the sampled value to the context.
+                If an int, sample n_steps from 1..max_n_steps according to
+                ``step_sampling`` and append the sampled value to the context.
             samples_per_theta: Number of transitions generated per parameter sample.
                 If None, use all adjacent reference states for each theta. Set to 1
                 to train on one transition per sampled theta.
             state_clamp_bounds: Optional bounds applied to noisy initial states.
                 Subsequent states are constrained by the Dynamics instance.
+            step_sampling: Step-count sampling distribution ('uniform', 'log_uniform',
+                or 'log_continuous').
+            vectorized: If True, simulate transitions in vectorized tensor chunks
+                instead of a per-sample Python loop.
+            vectorized_batch_size: Chunk size used when ``vectorized=True``.
         """
         all_xt = []
         all_ctx = []
@@ -200,6 +209,26 @@ class NLEEstimator:
             raise ValueError("noisy_init_strategy must be 'clamp' or 'resample'.")
         if max_noisy_init_attempts < 1:
             raise ValueError("max_noisy_init_attempts must be positive.")
+        if step_sampling not in {"uniform", "log_uniform", "log_continuous"}:
+            raise ValueError(
+                "step_sampling must be 'uniform', 'log_uniform', or 'log_continuous'."
+            )
+        if vectorized_batch_size < 1:
+            raise ValueError("vectorized_batch_size must be positive.")
+
+        if vectorized:
+            return self._generate_training_data_vectorized(
+                n_params=n_params,
+                x_ref=x_ref,
+                ref_noize=ref_noize,
+                max_n_steps=max_n_steps,
+                samples_per_theta=samples_per_theta,
+                state_clamp_bounds=state_clamp_bounds,
+                noisy_init_strategy=noisy_init_strategy,
+                max_noisy_init_attempts=max_noisy_init_attempts,
+                step_sampling=step_sampling,
+                batch_size=vectorized_batch_size,
+            )
         
         print(f"Generating training data from {n_params} parameter samples...")
         for _ in tqdm(range(n_params)):
@@ -221,6 +250,122 @@ class NLEEstimator:
         ctx_data = torch.stack(all_ctx).to(self.device)
 
         return xt_data, ctx_data
+
+    def _sample_n_steps_batch(
+            self,
+            size: int,
+            max_n_steps: int | None,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"],
+            device: torch.device,
+            dtype: torch.dtype) -> torch.Tensor:
+        if max_n_steps is None:
+            return torch.ones(size, device=device, dtype=dtype)
+        if step_sampling == "uniform":
+            return torch.randint(1, max_n_steps + 1, (size,), device=device).to(dtype)
+        u = torch.rand(size, device=device, dtype=torch.float64)
+        if step_sampling == "log_uniform":
+            return (u * math.log(max_n_steps + 1)).exp().floor().clamp(max=max_n_steps).to(dtype)
+        # log_continuous: continuous log-uniform on [1, max_n_steps]
+        return (u * math.log(max_n_steps)).exp().clamp(1.0, float(max_n_steps)).to(dtype)
+
+    def _simulate_batch(
+            self,
+            x_init: torch.Tensor,
+            theta: torch.Tensor,
+            n_steps: torch.Tensor) -> torch.Tensor:
+        """Vectorized Euler-Maruyama simulator supporting fractional final substeps."""
+        result = x_init.clone()
+        dt = float(self.dynamics.dt)
+        elapsed = n_steps.to(dtype=x_init.dtype, device=x_init.device) * dt
+        physical = self.dynamics.to_physical_theta(theta)
+        drift_theta, diffusion_theta = self.dynamics.split_theta(physical)
+        total_steps = math.ceil(float(elapsed.max().item()) / dt)
+        for step in range(total_steps):
+            h = (elapsed - step * dt).clamp(0.0, dt)
+            active = h > 0
+            if not torch.any(active):
+                break
+            state = result[active]
+            h_act = h[active].unsqueeze(-1)
+            drift = self.dynamics.drift(state, drift_theta[active])
+            diffusion = self.dynamics.diffusion(state, diffusion_theta[active])
+            noise = torch.randn(
+                (state.shape[0], diffusion.shape[-1], 1),
+                device=state.device,
+                dtype=state.dtype,
+            )
+            increment = (diffusion @ noise).squeeze(-1) * h_act.sqrt()
+            result[active] = self.dynamics.constrain_state(state + h_act * drift + increment)
+        if not torch.isfinite(result).all():
+            raise RuntimeError("Nonfinite simulator endpoint encountered during batch simulation.")
+        return result
+
+    def _generate_training_data_vectorized(
+            self,
+            *,
+            n_params: int,
+            x_ref: torch.Tensor,
+            ref_noize: float,
+            max_n_steps: int | None,
+            samples_per_theta: int | None,
+            state_clamp_bounds: tuple[float | None, float | None] | None,
+            noisy_init_strategy: Literal["clamp", "resample"],
+            max_noisy_init_attempts: int,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"],
+            batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        transitions_per_theta = (len(x_ref) - 1) if samples_per_theta is None else samples_per_theta
+        total_samples = n_params * transitions_per_theta
+        x_ref_dev = x_ref.to(self.device)
+        dtype = x_ref_dev.dtype
+        dev = x_ref_dev.device
+        bounds = self._normalize_bounds(state_clamp_bounds, argument_name="state_clamp_bounds")
+        xt_chunks = []
+        ctx_chunks = []
+
+        generated = 0
+        while generated < total_samples:
+            chunk = min(batch_size, total_samples - generated)
+            # Draw theta per transition (when samples_per_theta==1 this is 1:1;
+            # otherwise repeat each sampled theta transitions_per_theta times).
+            if transitions_per_theta == 1:
+                theta = self.sampling_dist.sample((chunk,)).to(device=dev, dtype=dtype)
+            else:
+                n_th = math.ceil(chunk / transitions_per_theta)
+                theta_base = self.sampling_dist.sample((n_th,)).to(device=dev, dtype=dtype)
+                theta = theta_base.repeat_interleave(transitions_per_theta, dim=0)[:chunk]
+
+            ref_idx = torch.randint(0, len(x_ref_dev) - 1, (chunk,), device=dev)
+            base_x = x_ref_dev[ref_idx]
+            x_init = base_x + torch.randn_like(base_x) * ref_noize
+            if noisy_init_strategy == "resample" and bounds is not None:
+                lo, hi = bounds
+                for _ in range(max_noisy_init_attempts):
+                    bad = torch.zeros(chunk, dtype=torch.bool, device=dev)
+                    if lo is not None:
+                        bad |= (x_init < lo).any(dim=-1)
+                    if hi is not None:
+                        bad |= (x_init > hi).any(dim=-1)
+                    if not torch.any(bad):
+                        break
+                    x_init[bad] = base_x[bad] + torch.randn_like(base_x[bad]) * ref_noize
+                else:
+                    raise RuntimeError(
+                        "Could not draw noisy initial states inside state_clamp_bounds."
+                    )
+            elif noisy_init_strategy == "clamp":
+                x_init = self._clamp_to_bounds(
+                    x_init, state_clamp_bounds, argument_name="state_clamp_bounds"
+                )
+
+            n_steps = self._sample_n_steps_batch(
+                chunk, max_n_steps, step_sampling, device=dev, dtype=dtype
+            )
+            x_next = self._simulate_batch(x_init, theta, n_steps)
+            xt_chunks.append(self._x_next_to_target(x_prev=x_init, x_next=x_next, n_steps=n_steps))
+            ctx_chunks.append(self._build_transition_context(theta, x_init, n_steps))
+            generated += chunk
+
+        return torch.cat(xt_chunks, dim=0), torch.cat(ctx_chunks, dim=0)
     
     @classmethod
     def build_spline_reference_path(
@@ -284,6 +429,9 @@ class NLEEstimator:
               reference_times: torch.Tensor | None = None,
               spline_clamp_bounds: tuple[float | None, float | None] | None = (0.0, None),
               training_data_cache_path: PathLike | None = None,
+              step_sampling: Literal["uniform", "log_uniform", "log_continuous"] = "uniform",
+              vectorized_generation: bool = False,
+              vectorized_batch_size: int = 32768,
               ) -> 'NLEEstimator':
         """
         Train the NLE estimator.
@@ -402,6 +550,9 @@ class NLEEstimator:
                 state_clamp_bounds=state_clamp_bounds,
                 noisy_init_strategy=noisy_init_strategy,
                 max_noisy_init_attempts=max_noisy_init_attempts,
+                step_sampling=step_sampling,
+                vectorized=vectorized_generation,
+                vectorized_batch_size=vectorized_batch_size,
             )
             if training_data_cache_path is not None:
                 training_data_cache_path.parent.mkdir(parents=True, exist_ok=True)
