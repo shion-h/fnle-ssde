@@ -10,6 +10,7 @@ from sbi.neural_nets.factory import likelihood_nn
 
 from fnle_ssde.dynamics import LotkaVolterraDynamics, OUDynamics
 from fnle_ssde.nle import NLEEstimator
+from fnle_ssde.rescaling import TimeRescaler
 from fnle_ssde.spline import ORIGINAL_SPLINE, fixed_shape_rational_quadratic_spline
 
 
@@ -171,6 +172,35 @@ class TestFNLEImprovements(unittest.TestCase):
         with torch.no_grad():
             lp = nle.transition_log_prob(x_next, theta=theta, x_prev=x_prev, n_steps=n_steps)
         self.assertTrue(torch.isfinite(lp).all())
+
+    def test_time_rescaler_multi_series_and_scale_invariance(self):
+        rng = torch.Generator().manual_seed(7)
+        base_series = []
+        for _ in range(3):
+            dts = 0.2 + 0.6 * torch.rand(20, generator=rng)
+            base_series.append(torch.cat((torch.zeros(1), dts.cumsum(0))))
+
+        rescaler_1x = TimeRescaler.from_observation_times(base_series, target_interval=0.5)
+        rescaled_1x = [rescaler_1x.rescale_times(t) for t in base_series]
+
+        # Test physical time scaled by 0.01x and 100x
+        for factor in (0.01, 100.0):
+            scaled_series = [t * factor for t in base_series]
+            rescaler = TimeRescaler.from_observation_times(scaled_series, target_interval=0.5)
+            self.assertAlmostEqual(rescaler.scale / rescaler_1x.scale, factor, places=5)
+            for t_s, t_ref in zip(scaled_series, rescaled_1x, strict=True):
+                torch.testing.assert_close(rescaler.rescale_times(t_s), t_ref, rtol=1e-5, atol=1e-5)
+
+        # Roundtrip parameter conversion (LV: 4 drift, 2 diffusion)
+        phys = torch.tensor([[0.8, 0.5, 0.7, 0.4, 0.1, 0.15]])
+        rescaled_th = rescaler_1x.physical_to_rescaled_theta(
+            phys, drift_indices=(0, 1, 2, 3), diffusion_indices=(4, 5)
+        )
+        recovered = rescaler_1x.rescaled_to_physical_theta(
+            rescaled_th, drift_indices=(0, 1, 2, 3), diffusion_indices=(4, 5)
+        )
+        torch.testing.assert_close(recovered, phys, rtol=1e-6, atol=1e-6)
+        self.assertGreaterEqual(rescaler_1x.recommended_max_n_steps(0.01), 1)
 
 
 if __name__ == "__main__":
