@@ -147,6 +147,31 @@ class TestFNLEImprovements(unittest.TestCase):
             torch.testing.assert_close(lp1, lp2, rtol=1e-6, atol=1e-6)
             self.assertTrue(torch.isfinite(samp).all())
 
+    def test_lr_halving_and_trailing_weight_averaging(self):
+        torch.manual_seed(0)
+        dyn = OUDynamics(dt=0.01, device="cpu")
+        nle = NLEEstimator(
+            dyn, device="cpu", target_type="scaled_dx",
+            hidden_features=16, num_transforms=2, num_bins=5,
+        )
+        x_ref = torch.linspace(-0.5, 0.5, 10).unsqueeze(-1)
+        nle.train(
+            x_ref=x_ref, n_params=64, ref_noize=0.1, max_n_steps=20,
+            samples_per_theta=1, batch_size=32, lr=1e-3, epochs=4,
+            stop_after_epochs=10, step_sampling="log_continuous",
+            vectorized_generation=True, halve_lr_every=2,
+            checkpoint_selection="average_last", average_last_k=2,
+        )
+        # Epochs 2 and 4 halve the LR -> 1e-3 * 0.25 = 2.5e-4
+        self.assertAlmostEqual(nle.last_learning_rate, 2.5e-4, places=7)
+        x_prev = torch.zeros(4, 1)
+        x_next = torch.ones(4, 1) * 0.1
+        theta = torch.zeros(4, 3)
+        n_steps = torch.ones(4) * 5.0
+        with torch.no_grad():
+            lp = nle.transition_log_prob(x_next, theta=theta, x_prev=x_prev, n_steps=n_steps)
+        self.assertTrue(torch.isfinite(lp).all())
+
 
 if __name__ == "__main__":
     unittest.main()

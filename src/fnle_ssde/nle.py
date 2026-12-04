@@ -1,3 +1,4 @@
+from collections import deque
 import math
 import time
 import warnings
@@ -438,6 +439,9 @@ class NLEEstimator:
               step_sampling: Literal["uniform", "log_uniform", "log_continuous"] = "uniform",
               vectorized_generation: bool = False,
               vectorized_batch_size: int = 32768,
+              halve_lr_every: int = 0,
+              checkpoint_selection: Literal["best_val", "last", "average_last"] = "best_val",
+              average_last_k: int = 4,
               ) -> 'NLEEstimator':
         """
         Train the NLE estimator.
@@ -497,6 +501,14 @@ class NLEEstimator:
         self.conditions_on_n_steps = max_n_steps is not None
         if max_n_steps is not None and max_n_steps < 1:
             raise ValueError("max_n_steps must be positive when specified.")
+        if halve_lr_every < 0:
+            raise ValueError("halve_lr_every must be nonnegative.")
+        if checkpoint_selection not in {"best_val", "last", "average_last"}:
+            raise ValueError(
+                "checkpoint_selection must be 'best_val', 'last', or 'average_last'."
+            )
+        if average_last_k < 1:
+            raise ValueError("average_last_k must be positive.")
 
         start_time = time.time()
         xt_data = None
@@ -607,14 +619,44 @@ class NLEEstimator:
             show_progress_bars=True
         )
         
-        self.estimator = inf.append_simulations(
-            theta=ctx_data, x=train_xt
-        ).train(
+        inf.append_simulations(theta=ctx_data, x=train_xt)
+        trailing_states: deque[dict[str, torch.Tensor]] = deque(maxlen=average_last_k)
+        if halve_lr_every > 0 or checkpoint_selection == "average_last":
+            orig_converged = inf._converged
+
+            def _wrapped_converged(epoch: int, stop_after: int) -> bool:
+                if checkpoint_selection == "average_last" and inf._neural_net is not None:
+                    trailing_states.append(
+                        {k: v.detach().cpu().clone() for k, v in inf._neural_net.state_dict().items()}
+                    )
+                if halve_lr_every > 0 and epoch > 0 and epoch % halve_lr_every == 0:
+                    for group in inf.optimizer.param_groups:
+                        group["lr"] *= 0.5
+                return orig_converged(epoch, stop_after)
+
+            inf._converged = _wrapped_converged
+
+        best_estimator = inf.train(
             training_batch_size=batch_size,
             learning_rate=lr,
             stop_after_epochs=stop_after_epochs,
             max_num_epochs=epochs
         )
+        if checkpoint_selection == "best_val":
+            self.estimator = best_estimator
+        elif checkpoint_selection == "last":
+            self.estimator = inf._neural_net
+        else:
+            if trailing_states:
+                averaged: dict[str, torch.Tensor] = {}
+                for key, val in trailing_states[-1].items():
+                    if val.is_floating_point():
+                        averaged[key] = sum(s[key] for s in trailing_states) / len(trailing_states)
+                    else:
+                        averaged[key] = val.clone()
+                inf._neural_net.load_state_dict(averaged)
+            self.estimator = inf._neural_net
+        self.last_learning_rate = float(inf.optimizer.param_groups[0]["lr"])
         
         self.estimator.eval()
         print(f"\nNLE training took {time.time() - start_time:.2f}s")
