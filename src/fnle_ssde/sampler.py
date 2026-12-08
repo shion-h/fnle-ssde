@@ -29,6 +29,7 @@ that each MCMC transition remains easy to inspect and modify.
 from __future__ import annotations
 
 import heapq
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -40,6 +41,48 @@ import pyro.distributions as dist
 from pyro.infer import HMC, MCMC, NUTS
 import torch
 from torch.distributions import Distribution, constraints
+
+class _WelfordDiagonal:
+    """Online diagonal variance estimator used strictly during burn-in warmup."""
+
+    def __init__(self, dim: int, init_scale: float = 0.05) -> None:
+        self.dim = int(dim)
+        self.n = 0
+        self.mean = np.zeros(self.dim, dtype=np.float64)
+        self.m2 = np.zeros(self.dim, dtype=np.float64)
+        self.init_scale = float(init_scale)
+
+    def update(self, x: np.ndarray) -> None:
+        arr = np.asarray(x, dtype=np.float64).reshape(self.dim)
+        self.n += 1
+        delta = arr - self.mean
+        self.mean += delta / self.n
+        self.m2 += delta * (arr - self.mean)
+
+    def scale(self, min_samples: int = 50) -> np.ndarray:
+        if self.n < min_samples:
+            return np.full(self.dim, self.init_scale, dtype=np.float64)
+        var = self.m2 / max(1, self.n - 1)
+        weight = self.n / (self.n + 50.0)
+        var_reg = weight * var + (1.0 - weight) * (self.init_scale ** 2)
+        return np.sqrt(np.clip(var_reg, 1e-8, 1e2))
+
+
+def _robbins_monro_log_step_update(
+    log_step: float,
+    accept_prob: float,
+    target_accept: float,
+    iteration: int,
+    *,
+    gamma0: float = 0.2,
+    low: float = 1e-4,
+    high: float = 5.0,
+) -> float:
+    """One diminishing Robbins-Monro update for log step size (burn-in only)."""
+    lr = gamma0 / ((iteration + 20.0) ** 0.6)
+    updated = log_step + lr * (float(accept_prob) - float(target_accept))
+    return float(np.clip(updated, math.log(low), math.log(high)))
+
 
 class SSDESampler:
     """
@@ -88,6 +131,7 @@ class SSDESampler:
         time_dtype: torch.dtype = torch.float64,
         seed: int = 0,
         latest_sample_path: Optional[str | os.PathLike[str]] = None,
+        warmup_sweeps: int = 0,
     ) -> None:
         """
         Parameters
@@ -175,6 +219,11 @@ class SSDESampler:
         self.latest_sample_path = (
             Path(latest_sample_path) if latest_sample_path is not None else None
         )
+        if not isinstance(warmup_sweeps, int) or isinstance(warmup_sweeps, bool) or warmup_sweeps < 0:
+            raise ValueError("warmup_sweeps must be a non-negative integer.")
+        self.warmup_sweeps = int(warmup_sweeps)
+        self._sweep_count = 0
+        self._adaptation_frozen = self.warmup_sweeps == 0
 
         self.Q = Q.to(device=self.device, dtype=self.dtype)
         self.omega_scale = float(omega_scale)
@@ -1754,13 +1803,33 @@ class SSDESampler:
         ).to(dtype=torch.long, device=self.device)
         return T_true, z_true, true_idx, pseudo_idx
 
-    def one_sweep(self) -> Dict[str, Any]:
+    @property
+    def is_adapting(self) -> bool:
+        """Whether burn-in adaptation is currently active."""
+        return (not self._adaptation_frozen) and (self._sweep_count < self.warmup_sweeps)
+
+    def freeze_adaptation(self) -> None:
+        """Permanently freeze all burn-in adaptation state to preserve invariance."""
+        self._adaptation_frozen = True
+
+    def one_sweep(self, *, adapt: Optional[bool] = None) -> Dict[str, Any]:
         """Run one MCMC sweep: augment grid, sample y, z, theta, tau, and Q."""
         if self.theta is None or self.log_tau is None:
             raise RuntimeError("Call initialize() before one_sweep().")
         for s in range(self.S):
             if self.T_true_list[s] is None or self.z_true_list[s] is None:
                 raise RuntimeError("Call initialize() before one_sweep().")
+
+        if adapt is None:
+            if not self._adaptation_frozen and self._sweep_count >= self.warmup_sweeps:
+                self.freeze_adaptation()
+            adapting = self.is_adapting
+        else:
+            if not isinstance(adapt, bool):
+                raise TypeError("adapt must be a bool or None.")
+            if not adapt and not self._adaptation_frozen:
+                self.freeze_adaptation()
+            adapting = adapt and (not self._adaptation_frozen)
 
         per_series_info: List[Dict[str, Any]] = []
         for s in range(self.S):
@@ -1842,8 +1911,13 @@ class SSDESampler:
             "log_tau_update": "conjugate_inverse_gamma",
             "Q_update": "conjugate_gamma",
             "omega": float(self.omega),
+            "adaptation_frozen": bool(self._adaptation_frozen or not adapting),
             "log_joint": log_joint,
         }
+
+        self._sweep_count += 1
+        if not self._adaptation_frozen and self._sweep_count >= self.warmup_sweeps:
+            self.freeze_adaptation()
 
         self.history["y_aug"].append([
             y.detach().cpu() if y is not None else None for y in self.y_aug_list
@@ -1868,8 +1942,20 @@ class SSDESampler:
         self._save_latest_sample()
         return sweep_info
 
-    def run(self, num_sweeps: int, verbose: bool = True) -> Dict[str, List[Any]]:
+    def run(
+        self,
+        num_sweeps: int,
+        verbose: bool = True,
+        *,
+        burn_in: Optional[int] = None,
+    ) -> Dict[str, List[Any]]:
         """Run multiple MCMC sweeps and return the stored history."""
+        if burn_in is not None:
+            if not isinstance(burn_in, int) or isinstance(burn_in, bool) or burn_in < 0:
+                raise ValueError("burn_in must be a non-negative integer.")
+            if self.warmup_sweeps == 0 and self._sweep_count == 0 and burn_in > 0:
+                self.warmup_sweeps = burn_in
+                self._adaptation_frozen = False
         if self.theta is None or self.log_tau is None or any(
             T_true is None or z_true is None
             for T_true, z_true in zip(self.T_true_list, self.z_true_list)

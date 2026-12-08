@@ -1,0 +1,69 @@
+"""Tests for burn-in adaptation lifecycle and MCMC improvements on SSDESampler / ExactOUSSDESampler."""
+
+import unittest
+
+import numpy as np
+import torch
+
+from fnle_ssde.dynamics import ExactTransitionOUDynamics
+from fnle_ssde.ou_sampler import ExactOUSSDESampler
+from fnle_ssde.sampler import _WelfordDiagonal, _robbins_monro_log_step_update
+
+
+def _make_small_ou_sampler(**kwargs):
+    torch.manual_seed(0)
+    t_obs = torch.linspace(0.0, 10.0, 11, dtype=torch.float64)
+    x_obs = torch.randn(11, 2, dtype=torch.float32) * 0.1
+    q = torch.tensor([[-0.1, 0.1], [0.1, -0.1]], dtype=torch.float32)
+    dyn = ExactTransitionOUDynamics(dt=0.01)
+    dyn.x_dim = 2
+    defaults = dict(
+        dynamics=dyn,
+        dtype=torch.float32,
+        time_dtype=torch.float64,
+        switching_parameter_mask=torch.tensor([False, True, False]),
+        seed=0,
+        omega_scale=3.0,
+        y_mh_config=dict(method="nuts", max_tree_depth=2, step_size=0.01),
+        theta_mh_config=dict(method="nuts", max_tree_depth=2, step_size=0.01),
+    )
+    defaults.update(kwargs)
+    sampler = ExactOUSSDESampler(q, x_obs, t_obs, float(t_obs[-1]), **defaults)
+    init_theta = torch.tensor([[np.log(0.15), -1.0, np.log(0.05)],
+                               [np.log(0.15), 1.0, np.log(0.05)]], dtype=torch.float32)
+    sampler.initialize(initial_theta=init_theta, initial_regime_probs=torch.tensor([0.5, 0.5]))
+    return sampler
+
+
+class TestMCMCImprovements(unittest.TestCase):
+    def test_welford_diagonal_and_robbins_monro(self):
+        w = _WelfordDiagonal(3, init_scale=0.05)
+        self.assertTrue(np.allclose(w.scale(), 0.05))
+        rng = np.random.default_rng(0)
+        for _ in range(200):
+            w.update(rng.normal(scale=[0.1, 0.5, 2.0]))
+        s = w.scale()
+        self.assertTrue(s[0] < s[1] < s[2])
+
+        lp = np.log(0.3)
+        lp_up = _robbins_monro_log_step_update(lp, 0.9, 0.574, 0)
+        lp_dn = _robbins_monro_log_step_update(lp, 0.1, 0.574, 0)
+        self.assertTrue(lp_up > lp > lp_dn)
+
+    def test_warmup_lifecycle_freezes_after_burn_in(self):
+        sampler = _make_small_ou_sampler(warmup_sweeps=3)
+        self.assertTrue(sampler.is_adapting)
+        infos = [sampler.one_sweep() for _ in range(5)]
+        # Sweep indices 0, 1, 2 adapt; at end of sweep 2 adaptation freezes permanently.
+        self.assertEqual([info["adaptation_frozen"] for info in infos], [False, False, False, True, True])
+        self.assertFalse(sampler.is_adapting)
+
+        # Default warmup_sweeps=0 keeps adaptation frozen immediately (legacy compatible)
+        legacy = _make_small_ou_sampler()
+        self.assertFalse(legacy.is_adapting)
+        info = legacy.one_sweep()
+        self.assertTrue(info["adaptation_frozen"])
+
+
+if __name__ == "__main__":
+    unittest.main()
