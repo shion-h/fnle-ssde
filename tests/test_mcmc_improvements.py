@@ -7,7 +7,7 @@ import torch
 
 from fnle_ssde.dynamics import ExactTransitionOUDynamics
 from fnle_ssde.ou_sampler import ExactOUSSDESampler
-from fnle_ssde.sampler import _WelfordDiagonal, _robbins_monro_log_step_update
+from fnle_ssde.sampler import SSDESampler, _WelfordDiagonal, _robbins_monro_log_step_update
 
 
 def _make_small_ou_sampler(**kwargs):
@@ -130,6 +130,46 @@ class TestMCMCImprovements(unittest.TestCase):
         self.assertEqual(steps[4], steps[5])
         self.assertEqual(steps[5], steps[6])
         self.assertIsNotNone(sampler._y_mala_frozen_eps[0])
+
+    def test_guided_sir_and_full_combined_extensions_on_ssde_sampler(self):
+        torch.manual_seed(1)
+        d = 6
+        t_obs = torch.linspace(0.0, 10.0, 11, dtype=torch.float64)
+        x_obs = torch.randn(11, d, dtype=torch.float32) * 0.1
+        q = torch.tensor([[-0.2, 0.2], [0.2, -0.2]], dtype=torch.float32)
+        dyn = ExactTransitionOUDynamics(dt=0.01)
+        dyn.x_dim = d
+        sampler = SSDESampler(
+            q, x_obs, t_obs, float(t_obs[-1]),
+            dynamics=dyn,
+            transition_log_prob_fn=dyn.transition_log_prob,
+            transition_sample_fn=dyn.sample_transition,
+            dtype=torch.float32,
+            time_dtype=torch.float64,
+            switching_parameter_mask=torch.tensor([False, True, False]),
+            seed=1,
+            omega_scale=3.0,
+            warmup_sweeps=5,
+            y_mh_config=dict(method="mala", precondition="local_curvature", num_steps=5, adapt_step_size=True),
+            theta_mh_config=dict(method="mala", precondition="diagonal", adapt_step_size=True, scale_warmup_start=1),
+            jump_shift_config=dict(enabled=True, num_steps=2, adapt_step_size=True),
+            sir_config=dict(num_particles=20, use_t_pseudo_in_sir=False, proposal="guided_bridge"),
+        )
+        init_theta = torch.tensor([[np.log(0.15), -1.0, np.log(0.05)],
+                                   [np.log(0.15), 1.0, np.log(0.05)]], dtype=torch.float32)
+        sampler.initialize(initial_theta=init_theta, initial_regime_probs=torch.tensor([0.5, 0.5]))
+        sampler.T_true_list[0] = torch.tensor([5.2], dtype=torch.float64)
+        sampler.z_true_list[0] = torch.tensor([0, 1], dtype=torch.long)
+
+        ess_vals = []
+        for _ in range(8):
+            info = sampler.one_sweep()
+            if not np.isnan(info["sir_mean_ess"]):
+                ess_vals.append(info["sir_mean_ess"])
+        self.assertTrue(info["adaptation_frozen"])
+        self.assertGreater(len(ess_vals), 0)
+        # Guided SIR with 20 particles on D=6 should retain high ESS (no degeneracy to 1)
+        self.assertGreater(float(np.mean(ess_vals)), 10.0)
 
 
 if __name__ == "__main__":

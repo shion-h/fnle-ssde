@@ -374,11 +374,17 @@ class SSDESampler:
         self.sir_config = {
             "num_particles": 64,
             "use_t_pseudo_in_sir": True,
+            "proposal": "forward",
         }
         if sir_config is not None:
+            unknown_sir = set(sir_config.keys()) - set(self.sir_config.keys())
+            if unknown_sir:
+                raise ValueError(f"Unknown sir_config setting(s): {', '.join(sorted(unknown_sir))}.")
             self.sir_config.update(sir_config)
         if not isinstance(self.sir_config["use_t_pseudo_in_sir"], bool):
             raise TypeError("sir_config['use_t_pseudo_in_sir'] must be a bool.")
+        if self.sir_config["proposal"] not in {"forward", "guided_bridge"}:
+            raise ValueError("sir_config['proposal'] must be either 'forward' or 'guided_bridge'.")
 
         self.jump_shift_config = self._prepare_jump_shift_config(jump_shift_config)
         self._last_jump_shift_diagnostics: List[Optional[Dict[str, Any]]] = [
@@ -2669,6 +2675,121 @@ class SSDESampler:
             y_np[:, d] = interp
         return y_np.to(device=self.device)
 
+    @torch.no_grad()
+    def _sample_inserted_y_by_guided_sir(
+        self,
+        new_grid_times: torch.Tensor,
+        new_z_aug: torch.Tensor,
+        new_cand_idx: torch.Tensor,
+        s: int = 0,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Model-agnostic Guided SIR bridge insertion using drift-informed Gaussian bridges.
+
+        Proposes particles sequentially using both left and right endpoints via
+        _drift_bridge_moments (no coordinate independence assumed), then evaluates all
+        (n_int + 1) * M transitions in a single batched _evaluate_batched_transition_logprobs call.
+        """
+        num_particles = int(self.sir_config["num_particles"])
+        info: Dict[str, float] = {
+            "num_particles": float(num_particles),
+            "min_ess": float("nan"),
+            "mean_ess": float("nan"),
+        }
+        self.last_sir_cand_particles = []
+        old_y = self.y_aug_list[s]
+        if old_y is None or self.T_all_list[s] is None:
+            return self._initialize_y_on_grid(s, new_grid_times), info
+        if self.theta is None:
+            raise RuntimeError("Initialize theta before running Guided SIR.")
+
+        times, is_old_pseudo, is_new = self._build_sir_work_grid(
+            s, new_grid_times[new_cand_idx]
+        )
+        regimes = self._expand_true_path_onto_grid(s, times)
+        y = torch.empty((len(times), self.D), dtype=self.dtype, device=self.device)
+        if not self.sir_config["use_t_pseudo_in_sir"]:
+            retain = torch.ones(len(old_y), dtype=torch.bool, device=self.device)
+            retain[self.pseudo_idx_list[s]] = False
+            old_y = old_y[retain]
+        y[~is_new] = old_y
+
+        boundaries = torch.nonzero(~is_new, as_tuple=False).flatten().tolist()
+        ess_list: List[float] = []
+
+        for left, right in zip(boundaries[:-1], boundaries[1:]):
+            n_int = right - left - 1
+            if n_int <= 0:
+                continue
+            y_left = y[left]
+            y_right = y[right]
+            t_seg = times[left:right + 1]
+            r_seg = regimes[left + 1:right + 1]
+
+            M = num_particles
+            particles = torch.empty((M, n_int + 2, self.D), dtype=self.dtype, device=self.device)
+            particles[:, 0, :] = y_left
+            particles[:, -1, :] = y_right
+            log_q = torch.zeros(M, dtype=torch.float64, device=self.device)
+            valid = torch.ones(M, dtype=torch.bool, device=self.device)
+
+            t_end = float(t_seg[-1].item())
+            y_right_batch = y_right.unsqueeze(0).expand(M, -1)
+            for k in range(1, n_int + 1):
+                dt1 = float((t_seg[k] - t_seg[k - 1]).item())
+                dt2 = float(t_end - t_seg[k].item())
+                rl = int(r_seg[k - 1].item())
+                rr = int(r_seg[k].item())
+                mean, var = self._drift_bridge_moments(
+                    particles[:, k - 1, :], y_right_batch, dt1, dt2, rl, rr
+                )
+                noise = torch.randn(
+                    (M, self.D), dtype=self.dtype, device="cpu", generator=self.rng
+                ).to(device=self.device)
+                cand = mean + var.sqrt() * noise
+                if self.dynamics.state_lower_bound is not None:
+                    lb = torch.as_tensor(self.dynamics.state_lower_bound, dtype=self.dtype, device=self.device)
+                    valid &= torch.all(cand > lb, dim=-1)
+                if self.dynamics.state_upper_bound is not None:
+                    ub = torch.as_tensor(self.dynamics.state_upper_bound, dtype=self.dtype, device=self.device)
+                    valid &= torch.all(cand < ub, dim=-1)
+                particles[:, k, :] = cand
+                log_q += -0.5 * torch.sum(((cand - mean) ** 2 / var + torch.log(var)).double(), dim=-1)
+
+            y_prev_batch = particles[:, :-1, :].reshape(-1, self.D)
+            y_next_batch = particles[:, 1:, :].reshape(-1, self.D)
+            dt_seg = (t_seg[1:] - t_seg[:-1]).to(dtype=self.dtype)
+            dt_batch = dt_seg.unsqueeze(0).expand(M, -1).reshape(-1)
+            th_seg = self.theta[r_seg]
+            th_batch = th_seg.unsqueeze(0).expand(M, -1, -1).reshape(-1, th_seg.shape[-1])
+
+            lp_batch = self._evaluate_batched_transition_logprobs(
+                y_prev_batch, y_next_batch, th_batch, dt_batch
+            )
+            log_p = lp_batch.reshape(M, n_int + 1).double().sum(dim=-1)
+            log_w = torch.where(valid, log_p - log_q, torch.full_like(log_p, float("-inf")))
+            finite_mask = torch.isfinite(log_w)
+            if torch.any(finite_mask):
+                max_lw = torch.max(log_w[finite_mask])
+                w = torch.where(finite_mask, torch.exp(log_w - max_lw), torch.zeros_like(log_w))
+                w_sum = torch.sum(w)
+                if w_sum > 0 and torch.isfinite(w_sum):
+                    probs = w / w_sum
+                    ess = float((1.0 / torch.sum(probs * probs)).item())
+                    idx = int(torch.multinomial(probs.cpu(), 1, generator=self.rng).item())
+                else:
+                    ess = 1.0
+                    idx = 0
+            else:
+                ess = 1.0
+                idx = 0
+            ess_list.append(ess)
+            y[left + 1:right] = particles[idx, 1:-1, :]
+
+        if ess_list:
+            info["min_ess"] = float(min(ess_list))
+            info["mean_ess"] = float(sum(ess_list) / len(ess_list))
+        return y[~is_old_pseudo], info
+
     def _sample_inserted_y_by_forward_sir(
         self,
         new_grid_times: torch.Tensor,
@@ -2697,6 +2818,13 @@ class SSDESampler:
         enabled, old-only pseudo points serve as bridge endpoints and are then
         marginalized.
         """
+        if self.sir_config.get("proposal", "forward") == "guided_bridge":
+            return self._sample_inserted_y_by_guided_sir(
+                new_grid_times=new_grid_times,
+                new_z_aug=new_z_aug,
+                new_cand_idx=new_cand_idx,
+                s=s,
+            )
         num_particles = int(self.sir_config["num_particles"])
         if num_particles < 1:
             raise ValueError("sir_config['num_particles'] must be positive.")
