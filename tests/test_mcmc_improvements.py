@@ -87,6 +87,27 @@ class TestMCMCImprovements(unittest.TestCase):
         self.assertIsNotNone(sampler._theta_mala_frozen_scale)
         self.assertIsNotNone(sampler._theta_mala_frozen_eps)
 
+    def test_jump_time_shift_mh_moves_jumps_and_freezes(self):
+        sampler = _make_small_ou_sampler(
+            warmup_sweeps=4,
+            jump_shift_config=dict(enabled=True, num_steps=3, adapt_step_size=True),
+        )
+        # Seed a true jump near t=5.0
+        sampler.T_true_list[0] = torch.tensor([4.85], dtype=torch.float64)
+        sampler.z_true_list[0] = torch.tensor([0, 1], dtype=torch.long)
+        sds = []
+        attempted_total = 0
+        for _ in range(7):
+            info = sampler.one_sweep()
+            js = info["jump_shift"][0]
+            self.assertTrue(js["enabled"])
+            sds.append(js["step_size"])
+            attempted_total += js["attempted"]
+        self.assertGreater(attempted_total, 0)
+        self.assertEqual(sds[4], sds[5])
+        self.assertEqual(sds[5], sds[6])
+        self.assertIsNotNone(sampler._jump_shift_frozen_sd[0])
+
 
 if __name__ == "__main__":
     unittest.main()

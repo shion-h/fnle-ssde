@@ -122,6 +122,7 @@ class SSDESampler:
         y_mh_config: Optional[Dict[str, Any]] = None,
         theta_mh_config: Optional[Dict[str, Any]] = None,
         sir_config: Optional[Dict[str, Any]] = None,
+        jump_shift_config: Optional[Dict[str, Any]] = None,
         prior_config: Optional[Dict[str, Any]] = None,
         theta_prior: Optional[Distribution] = None,
         switching_parameter_mask: Optional[torch.Tensor] = None,
@@ -379,6 +380,22 @@ class SSDESampler:
         if not isinstance(self.sir_config["use_t_pseudo_in_sir"], bool):
             raise TypeError("sir_config['use_t_pseudo_in_sir'] must be a bool.")
 
+        self.jump_shift_config = self._prepare_jump_shift_config(jump_shift_config)
+        self._last_jump_shift_diagnostics: List[Optional[Dict[str, Any]]] = [
+            None for _ in range(self.S)
+        ]
+        default_shift_sd = [
+            float(self.jump_shift_config["step_size"])
+            if self.jump_shift_config["step_size"] is not None
+            else float(0.15 * torch.median(self.T_obs_list[s].diff()).item())
+            for s in range(self.S)
+        ]
+        self._jump_shift_log_sd: List[float] = [
+            math.log(max(sd, 1e-4)) for sd in default_shift_sd
+        ]
+        self._jump_shift_frozen_sd: List[Optional[float]] = [None for _ in range(self.S)]
+        self._jump_shift_adapt_steps: List[int] = [0 for _ in range(self.S)]
+
         self.prior_config = {
             "theta_loc": 0.0,
             "theta_scale": 1.0,
@@ -490,6 +507,42 @@ class SSDESampler:
             sws = prepared["scale_warmup_start"]
             if not isinstance(sws, int) or isinstance(sws, bool) or sws < 0:
                 raise ValueError(f"{argument_name}['scale_warmup_start'] must be a non-negative int.")
+        return prepared
+
+    @staticmethod
+    def _prepare_jump_shift_config(
+        config: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        prepared: Dict[str, Any] = {
+            "enabled": False,
+            "num_steps": 2,
+            "step_size": None,
+            "adapt_step_size": False,
+            "target_accept": 0.35,
+        }
+        if config is None:
+            return prepared
+        allowed = set(prepared.keys())
+        unknown = set(config.keys()) - allowed
+        if unknown:
+            raise ValueError(f"Unknown jump_shift_config setting(s): {', '.join(sorted(unknown))}.")
+        prepared.update(config)
+        if not isinstance(prepared["enabled"], bool):
+            raise ValueError("jump_shift_config['enabled'] must be a bool.")
+        ns = prepared["num_steps"]
+        if not isinstance(ns, int) or isinstance(ns, bool) or ns < 1:
+            raise ValueError("jump_shift_config['num_steps'] must be a positive int.")
+        if prepared["step_size"] is not None:
+            sd = float(prepared["step_size"])
+            if not math.isfinite(sd) or sd <= 0.0:
+                raise ValueError("jump_shift_config['step_size'] must be finite and positive.")
+            prepared["step_size"] = sd
+        if not isinstance(prepared["adapt_step_size"], bool):
+            raise ValueError("jump_shift_config['adapt_step_size'] must be a bool.")
+        ta = float(prepared["target_accept"])
+        if not (0.0 < ta < 1.0):
+            raise ValueError("jump_shift_config['target_accept'] must be in (0, 1).")
+        prepared["target_accept"] = ta
         return prepared
 
     @staticmethod
@@ -2008,6 +2061,244 @@ class SSDESampler:
         """Whether burn-in adaptation is currently active."""
         return (not self._adaptation_frozen) and (self._sweep_count < self.warmup_sweeps)
 
+    def _drift_bridge_moments(
+        self,
+        y_left: torch.Tensor,
+        y_right: torch.Tensor,
+        dt1: float,
+        dt2: float,
+        regime_left: int,
+        regime_right: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Model-agnostic Euler drift-informed Gaussian bridge moments (mean, diag_var).
+
+        Supports batched y_left of shape (..., D) and y_right of shape (..., D)
+        for arbitrary Dynamics subclasses without assuming coordinate independence.
+        """
+        phys_th = self.dynamics.to_physical_theta(self.theta)
+        th_d_l, th_g_l = self.dynamics.split_theta(phys_th[regime_left])
+        th_d_r, th_g_r = self.dynamics.split_theta(phys_th[regime_right])
+
+        m1 = y_left + self.dynamics.drift(y_left, th_d_l) * dt1
+        g1 = self.dynamics.diffusion(y_left, th_g_l)
+        v1 = (g1 * g1).sum(dim=-1).clamp_min(1e-12) * dt1
+
+        m2 = y_right - self.dynamics.drift(y_right, th_d_r) * dt2
+        g2 = self.dynamics.diffusion(y_right, th_g_r)
+        v2 = (g2 * g2).sum(dim=-1).clamp_min(1e-12) * dt2
+
+        inv_v1 = 1.0 / v1
+        inv_v2 = 1.0 / v2
+        var = 1.0 / (inv_v1 + inv_v2)
+        mean = var * (m1 * inv_v1 + m2 * inv_v2)
+        return mean, var
+
+    @torch.no_grad()
+    def sample_jump_times_mh(self, s: int, *, adapt: bool = False) -> Dict[str, Any]:
+        """Model-agnostic local jump-time shift MH on the pruned grid (T_obs U T_true).
+
+        Moves each true jump time tau_j (and its state y(tau_j)) via symmetric Gaussian
+        time proposals (crossing observation times cleanly) paired with drift-informed
+        local Gaussian bridge proposals. Strictly preserves detailed balance when
+        shift_sd is fixed.
+        """
+        cfg = self.jump_shift_config
+        T_true = self.T_true_list[s]
+        z_true = self.z_true_list[s]
+        m = int(T_true.numel())
+        cur_sd = (
+            self._jump_shift_frozen_sd[s]
+            if self._jump_shift_frozen_sd[s] is not None
+            else math.exp(self._jump_shift_log_sd[s])
+        )
+        if m == 0:
+            diag = {"enabled": True, "attempted": 0, "accepted": 0, "acceptance_rate": float("nan"), "step_size": cur_sd}
+            self._last_jump_shift_diagnostics[s] = diag
+            return diag
+
+        T_obs = self.T_obs_list[s]
+        T_all = self.T_all_list[s]
+        y_all = self.y_aug_list[s]
+        pseudo_idx = self.pseudo_idx_list[s]
+
+        keep = torch.ones(len(T_all), dtype=torch.bool, device=T_all.device)
+        if pseudo_idx is not None and len(pseudo_idx) > 0:
+            keep[pseudo_idx] = False
+        T_kept = T_all[keep].clone()
+        y_kept = y_all[keep].clone()
+
+        obs_pos = torch.searchsorted(T_kept, T_obs)
+        y_obs_cur = y_kept[obs_pos].clone()
+        jump_pos = torch.searchsorted(T_kept, T_true)
+        T_true_cur = T_true.clone()
+        y_jump_cur = y_kept[jump_pos].clone()
+
+        Q_diag = torch.diag(self.Q).double().cpu().numpy()
+        T_obs_np = T_obs.double().cpu().numpy()
+        t_min, t_max = float(T_obs_np[0]), float(T_obs_np[-1])
+        eps_guard = 1e-6
+        n_steps = int(cfg["num_steps"])
+
+        accepted = 0
+        attempted = 0
+
+        for _ in range(n_steps):
+            for j in range(m):
+                attempted += 1
+                tau_old = float(T_true_cur[j].item())
+                low = float(T_true_cur[j - 1].item()) if j > 0 else t_min
+                high = float(T_true_cur[j + 1].item()) if j + 1 < m else t_max
+
+                if np.min(np.abs(T_obs_np - tau_old)) < eps_guard:
+                    continue
+
+                delta = float(torch.randn((), generator=self.rng).item()) * cur_sd
+                tau_new = tau_old + delta
+                if tau_new <= low + eps_guard or tau_new >= high - eps_guard:
+                    continue
+                if np.min(np.abs(T_obs_np - tau_new)) < eps_guard:
+                    continue
+
+                k_old = int(np.searchsorted(T_obs_np, tau_old, side="right")) - 1
+                k_new = int(np.searchsorted(T_obs_np, tau_new, side="right")) - 1
+
+                t_l_old = max(low, float(T_obs_np[k_old]))
+                y_l_old = y_jump_cur[j - 1] if (j > 0 and low > float(T_obs_np[k_old])) else y_obs_cur[k_old]
+                t_r_old = min(high, float(T_obs_np[k_old + 1]))
+                y_r_old = y_jump_cur[j + 1] if (j + 1 < m and high < float(T_obs_np[k_old + 1])) else y_obs_cur[k_old + 1]
+
+                t_l_new = max(low, float(T_obs_np[k_new]))
+                y_l_new = y_jump_cur[j - 1] if (j > 0 and low > float(T_obs_np[k_new])) else y_obs_cur[k_new]
+                t_r_new = min(high, float(T_obs_np[k_new + 1]))
+                y_r_new = y_jump_cur[j + 1] if (j + 1 < m and high < float(T_obs_np[k_new + 1])) else y_obs_cur[k_new + 1]
+
+                z_before = int(z_true[j].item())
+                z_after = int(z_true[j + 1].item())
+
+                m_old, v_old = self._drift_bridge_moments(
+                    y_l_old, y_r_old, tau_old - t_l_old, t_r_old - tau_old, z_before, z_after
+                )
+                m_new, v_new = self._drift_bridge_moments(
+                    y_l_new, y_r_new, tau_new - t_l_new, t_r_new - tau_new, z_before, z_after
+                )
+
+                y_old_j = y_jump_cur[j]
+                noise = torch.randn(
+                    y_old_j.shape, dtype=y_old_j.dtype, device="cpu", generator=self.rng
+                ).to(device=y_old_j.device)
+                y_new_j = m_new + v_new.sqrt() * noise
+                # Respect state bounds if the dynamics define any (e.g. positivity)
+                if self.dynamics.state_lower_bound is not None:
+                    lb = torch.as_tensor(self.dynamics.state_lower_bound, dtype=y_new_j.dtype, device=y_new_j.device)
+                    if torch.any(y_new_j <= lb):
+                        continue
+                if self.dynamics.state_upper_bound is not None:
+                    ub = torch.as_tensor(self.dynamics.state_upper_bound, dtype=y_new_j.dtype, device=y_new_j.device)
+                    if torch.any(y_new_j >= ub):
+                        continue
+
+                log_q_old = float(-0.5 * torch.sum((y_old_j - m_old) ** 2 / v_old + torch.log(v_old)).item())
+                log_q_new = float(-0.5 * torch.sum((y_new_j - m_new) ** 2 / v_new + torch.log(v_new)).item())
+
+                k_start = min(k_old, k_new)
+                k_end = max(k_old + 1, k_new + 1)
+                fixed_t: List[float] = []
+                fixed_y: List[torch.Tensor] = []
+                if j > 0 and low > float(T_obs_np[k_start]):
+                    fixed_t.append(low)
+                    fixed_y.append(y_jump_cur[j - 1])
+                    obs_lo = k_start + 1
+                else:
+                    obs_lo = k_start
+                if j + 1 < m and high < float(T_obs_np[k_end]):
+                    obs_hi = k_end - 1
+                    add_high = True
+                else:
+                    obs_hi = k_end
+                    add_high = False
+                for idx in range(obs_lo, obs_hi + 1):
+                    fixed_t.append(float(T_obs_np[idx]))
+                    fixed_y.append(y_obs_cur[idx])
+                if add_high:
+                    fixed_t.append(high)
+                    fixed_y.append(y_jump_cur[j + 1])
+
+                def _seg_logprob(tau_val: float, y_val: torch.Tensor) -> float:
+                    pos = int(np.searchsorted(fixed_t, tau_val))
+                    ts = torch.tensor(
+                        fixed_t[:pos] + [tau_val] + fixed_t[pos:],
+                        dtype=self.time_dtype,
+                        device=self.device,
+                    )
+                    ys = torch.stack(fixed_y[:pos] + [y_val] + fixed_y[pos:], dim=0)
+                    regs = torch.tensor(
+                        [z_before] * pos + [z_after] * (len(ts) - 1 - pos),
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    lp = self._evaluate_batched_transition_logprobs(
+                        ys[:-1], ys[1:], self.theta[regs], ts.diff().to(dtype=self.dtype)
+                    )
+                    return float(lp.sum().item())
+
+                lp_old = _seg_logprob(tau_old, y_old_j)
+                lp_new = _seg_logprob(tau_new, y_new_j)
+                if not (math.isfinite(lp_old) and math.isfinite(lp_new)):
+                    continue
+
+                log_prior_ratio = (Q_diag[z_before] - Q_diag[z_after]) * (tau_new - tau_old)
+                log_alpha = (lp_new - lp_old) + log_prior_ratio + (log_q_old - log_q_new)
+                u = float(torch.rand((), generator=self.rng).item())
+                if math.log(max(u, 1e-30)) < log_alpha:
+                    T_true_cur[j] = tau_new
+                    y_jump_cur[j] = y_new_j
+                    accepted += 1
+
+        if accepted > 0:
+            all_t = torch.cat([T_obs, T_true_cur])
+            all_y = torch.cat([y_obs_cur, y_jump_cur], dim=0)
+            order = torch.argsort(all_t)
+            new_T_all = all_t[order]
+            new_y_all = all_y[order]
+            is_obs = torch.zeros(len(new_T_all), dtype=torch.bool, device=new_T_all.device)
+            is_obs[torch.argsort(order)[:len(T_obs)]] = True
+            new_obs_idx = torch.nonzero(is_obs, as_tuple=False).flatten()
+            new_true_idx = torch.nonzero(~is_obs, as_tuple=False).flatten()
+            self.T_true_list[s] = T_true_cur
+            self.T_all_list[s] = new_T_all
+            self.y_aug_list[s] = new_y_all
+            self.z_aug_list[s] = self._expand_true_path_onto_grid(s, new_T_all)
+            self.obs_idx_list[s] = new_obs_idx
+            self.true_idx_list[s] = new_true_idx
+            self.pseudo_idx_list[s] = torch.empty(0, dtype=torch.long, device=new_T_all.device)
+            is_ev = torch.zeros(len(new_T_all), dtype=torch.bool, device=new_T_all.device)
+            is_ev[new_true_idx] = True
+            self.is_event_time_list[s] = is_ev
+
+        acc_rate = accepted / max(1, attempted)
+        adapt_sd = bool(cfg["adapt_step_size"]) and adapt and attempted > 0
+        if adapt_sd:
+            self._jump_shift_log_sd[s] = _robbins_monro_log_step_update(
+                self._jump_shift_log_sd[s],
+                acc_rate,
+                float(cfg["target_accept"]),
+                self._jump_shift_adapt_steps[s],
+                gamma0=0.25,
+                low=1e-4,
+                high=max(2.0, 0.5 * (t_max - t_min)),
+            )
+            self._jump_shift_adapt_steps[s] += 1
+
+        diag = {
+            "enabled": True,
+            "attempted": attempted,
+            "accepted": accepted,
+            "acceptance_rate": float(acc_rate),
+            "step_size": float(cur_sd),
+        }
+        self._last_jump_shift_diagnostics[s] = diag
+        return diag
+
     def freeze_adaptation(self) -> None:
         """Permanently freeze all burn-in adaptation state to preserve invariance."""
         self._adaptation_frozen = True
@@ -2024,6 +2315,10 @@ class SSDESampler:
                     dtype=self.dtype,
                     device=self.device,
                 )
+        if self.jump_shift_config["enabled"]:
+            for s in range(self.S):
+                if self._jump_shift_frozen_sd[s] is None:
+                    self._jump_shift_frozen_sd[s] = math.exp(self._jump_shift_log_sd[s])
 
     def one_sweep(self, *, adapt: Optional[bool] = None) -> Dict[str, Any]:
         """Run one MCMC sweep: augment grid, sample y, z, theta, tau, and Q."""
@@ -2070,6 +2365,8 @@ class SSDESampler:
                 z_aug=self.z_aug_list[s],
                 is_event_time=is_event_time,
             )
+            if self.jump_shift_config["enabled"]:
+                self.sample_jump_times_mh(s, adapt=adapting)
             per_series_info.append(
                 {
                     "series": s + 1,
@@ -2119,6 +2416,11 @@ class SSDESampler:
             "theta_mh": (
                 dict(self._last_theta_mh_diagnostics)
                 if self._last_theta_mh_diagnostics is not None
+                else None
+            ),
+            "jump_shift": (
+                [dict(d) if d is not None else None for d in self._last_jump_shift_diagnostics]
+                if self.jump_shift_config["enabled"]
                 else None
             ),
             "log_tau_update": "conjugate_inverse_gamma",
