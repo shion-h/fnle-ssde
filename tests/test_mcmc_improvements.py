@@ -108,6 +108,29 @@ class TestMCMCImprovements(unittest.TestCase):
         self.assertEqual(sds[5], sds[6])
         self.assertIsNotNone(sampler._jump_shift_frozen_sd[0])
 
+    def test_y_local_curvature_mala_adapts_then_freezes(self):
+        sampler = _make_small_ou_sampler(
+            warmup_sweeps=4,
+            y_mh_config=dict(
+                method="mala",
+                precondition="local_curvature",
+                num_steps=5,
+                adapt_step_size=True,
+                target_accept=0.574,
+            ),
+        )
+        steps = []
+        for _ in range(7):
+            info = sampler.one_sweep()
+            ym = info["y_mh"][0]
+            self.assertEqual(ym["method"], "mala")
+            self.assertEqual(ym["precondition"], "local_curvature")
+            self.assertEqual(ym["num_steps"], 5)
+            steps.append(ym["step_size"])
+        self.assertEqual(steps[4], steps[5])
+        self.assertEqual(steps[5], steps[6])
+        self.assertIsNotNone(sampler._y_mala_frozen_eps[0])
+
 
 if __name__ == "__main__":
     unittest.main()

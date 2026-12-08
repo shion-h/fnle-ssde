@@ -460,9 +460,8 @@ class SSDESampler:
             allowed_keys = {"max_tree_depth", "step_size", "adapt_step_size"}
         else:
             precondition = supplied.get("precondition", "none")
-            default_step = 0.4 if (argument_name == "theta_mh_config" and precondition == "diagonal") else 0.01
-            prepared = {"method": "mala", "step_size": default_step}
             if argument_name == "theta_mh_config":
+                default_step = 0.4 if precondition == "diagonal" else 0.01
                 allowed_keys = {
                     "step_size",
                     "precondition",
@@ -473,7 +472,15 @@ class SSDESampler:
                     "scale_warmup_start",
                 }
             else:
-                allowed_keys = {"step_size"}
+                default_step = 0.35 if precondition == "local_curvature" else 0.01
+                allowed_keys = {
+                    "step_size",
+                    "precondition",
+                    "adapt_step_size",
+                    "target_accept",
+                    "num_steps",
+                }
+            prepared = {"method": "mala", "step_size": default_step}
         unknown_keys = set(supplied) - allowed_keys
         if unknown_keys:
             unknown = ", ".join(sorted(unknown_keys))
@@ -488,7 +495,11 @@ class SSDESampler:
                     f"{argument_name}['step_size'] must be finite and positive."
                 )
         if "precondition" in prepared:
-            valid_precond = {"none", "diagonal"} if argument_name == "theta_mh_config" else {"none"}
+            valid_precond = (
+                {"none", "diagonal"}
+                if argument_name == "theta_mh_config"
+                else {"none", "local_curvature"}
+            )
             if prepared["precondition"] not in valid_precond:
                 raise ValueError(f"{argument_name}['precondition'] must be one of {sorted(valid_precond)}.")
         if "target_accept" in prepared:
@@ -644,10 +655,55 @@ class SSDESampler:
         )
         self._initializing_nuts = False
         self._init_theta_mala_state()
+        self._init_y_mala_state()
         if any(config["method"] == "nuts" and "step_size" not in config
                and not config.get("adapt_step_size", False)
                for config in (self.y_mh_config, self.theta_mh_config)):
             self._initialize_nuts_step_sizes()
+
+    def _use_native_y_mala(self) -> bool:
+        cfg = self.y_mh_config
+        return cfg["method"] == "mala" and (
+            cfg.get("precondition", "none") != "none"
+            or cfg.get("adapt_step_size", False)
+            or cfg.get("num_steps", 1) > 1
+        )
+
+    def _init_y_mala_state(self) -> None:
+        init_eps = float(self.y_mh_config.get("step_size", 0.35))
+        self._y_mala_log_eps: List[float] = [math.log(init_eps) for _ in range(self.S)]
+        self._y_mala_frozen_eps: List[Optional[float]] = [None for _ in range(self.S)]
+        self._y_mala_adapt_steps: List[int] = [0 for _ in range(self.S)]
+
+    @torch.no_grad()
+    def _compute_y_local_scale(
+        self,
+        s: int,
+        T_all: torch.Tensor,
+        obs_idx: torch.Tensor,
+        z_aug: torch.Tensor,
+    ) -> torch.Tensor:
+        """State-independent (y-free) local diagonal curvature preconditioner for y.
+
+        Depends only on fixed observations x_obs (for state-dependent diffusion scale
+        reference) and the conditioned variables (T_all, obs_idx, z_aug, theta, log_tau),
+        strictly preserving detailed balance for p(y | theta, tau, z, T_all).
+        """
+        n = int(T_all.shape[0])
+        dt = (T_all[1:] - T_all[:-1]).to(dtype=self.dtype).clamp_min(1e-6)  # (n-1,)
+        y_ref = self._initialize_y_on_grid(s, T_all)[:-1]  # (n-1, D), depends only on x_obs
+        phys_th = self.dynamics.to_physical_theta(self.theta)
+        _, th_g = self.dynamics.split_theta(phys_th[z_aug[1:]])
+        g = self.dynamics.diffusion(y_ref, th_g)  # (n-1, D, noise_dim)
+        var_rate = (g * g).sum(dim=-1).clamp_min(1e-12)  # (n-1, D)
+        inv_v = 1.0 / (var_rate * dt[:, None])  # (n-1, D)
+
+        prec = torch.zeros((n, self.D), dtype=self.dtype, device=self.device)
+        prec[:-1] += inv_v
+        prec[1:] += inv_v
+        inv_tau2 = torch.exp(-2.0 * self.log_tau).to(dtype=self.dtype)  # (D,)
+        prec[obs_idx] += inv_tau2[None, :]
+        return prec.rsqrt()
 
     def _use_native_theta_mala(self) -> bool:
         cfg = self.theta_mh_config
@@ -1558,6 +1614,8 @@ class SSDESampler:
         self,
         s: int,
         y_init: torch.Tensor,
+        *,
+        adapt: bool = False,
     ) -> torch.Tensor:
         """Apply the selected MH transition to the full augmented latent path."""
         T_all = self.T_all_list[s]
@@ -1568,6 +1626,9 @@ class SSDESampler:
             raise RuntimeError("Sampler must be initialized before sample_y_mh().")
         if self.theta is None or self.log_tau is None:
             raise RuntimeError("Sampler parameters have not been initialized.")
+
+        if self._use_native_y_mala():
+            return self._sample_y_native_mala(s, y_init, T_all, z_aug, obs_idx, x_obs, adapt=adapt)
 
         def y_potential_fn(params: Dict[str, torch.Tensor]) -> torch.Tensor:
             return -self.logprob_y_given_z_theta(
@@ -1592,6 +1653,78 @@ class SSDESampler:
             self.y_nuts_step_sizes[s] = diagnostics["step_size"]
         self._last_y_mh_diagnostics[s] = diagnostics
         return samples["y_aug"]
+
+    def _sample_y_native_mala(
+        self,
+        s: int,
+        y_init: torch.Tensor,
+        T_all: torch.Tensor,
+        z_aug: torch.Tensor,
+        obs_idx: torch.Tensor,
+        x_obs: torch.Tensor,
+        *,
+        adapt: bool = False,
+    ) -> torch.Tensor:
+        """Run native PyTorch preconditioned MALA for y (burn-in step-size adaptation only)."""
+        cfg = self.y_mh_config
+        precond = cfg.get("precondition", "none")
+        num_steps = int(cfg.get("num_steps", 1))
+        adapt_eps = bool(cfg.get("adapt_step_size", False)) and adapt
+        cur_eps = (
+            self._y_mala_frozen_eps[s]
+            if self._y_mala_frozen_eps[s] is not None
+            else math.exp(self._y_mala_log_eps[s])
+        )
+        if precond == "local_curvature":
+            y_scale = self._compute_y_local_scale(s, T_all, obs_idx, z_aug)
+        else:
+            y_scale = torch.ones_like(y_init)
+
+        def logp_y(y_cur: torch.Tensor) -> torch.Tensor:
+            return self.logprob_y_given_z_theta(
+                y_aug=y_cur,
+                z_aug=z_aug,
+                T_all=T_all,
+                obs_idx=obs_idx,
+                x_obs=x_obs,
+                theta=self.theta,
+                log_tau=self.log_tau,
+            )
+
+        y_cur = y_init
+        acc_sum = 0.0
+        accepted_cnt = 0
+        for _ in range(num_steps):
+            y_cur, acc_prob, acc = self._native_preconditioned_mala_step(
+                logp_y, y_cur, cur_eps, y_scale
+            )
+            acc_sum += acc_prob
+            accepted_cnt += int(acc)
+        mean_acc = acc_sum / num_steps
+
+        if adapt_eps:
+            self._y_mala_log_eps[s] = _robbins_monro_log_step_update(
+                self._y_mala_log_eps[s],
+                mean_acc,
+                float(cfg.get("target_accept", 0.574)),
+                self._y_mala_adapt_steps[s],
+                gamma0=0.2,
+                low=1e-4,
+                high=2.0,
+            )
+            self._y_mala_adapt_steps[s] += 1
+
+        self._last_y_mh_diagnostics[s] = {
+            "method": "mala",
+            "precondition": precond,
+            "num_steps": num_steps,
+            "step_size": float(cur_eps),
+            "mean_accept_prob": float(mean_acc),
+            "acceptance_rate": float(accepted_cnt / num_steps),
+            "divergences": [],
+            "adapt_step_size": bool(adapt_eps),
+        }
+        return y_cur
 
     def sample_theta_mh(self, *, adapt: bool = False) -> torch.Tensor:
         """Apply the selected MH transition to the non-fixed theta coordinates."""
@@ -2319,6 +2452,10 @@ class SSDESampler:
             for s in range(self.S):
                 if self._jump_shift_frozen_sd[s] is None:
                     self._jump_shift_frozen_sd[s] = math.exp(self._jump_shift_log_sd[s])
+        if getattr(self, "_use_native_y_mala", lambda: False)():
+            for s in range(self.S):
+                if self._y_mala_frozen_eps[s] is None:
+                    self._y_mala_frozen_eps[s] = math.exp(self._y_mala_log_eps[s])
 
     def one_sweep(self, *, adapt: Optional[bool] = None) -> Dict[str, Any]:
         """Run one MCMC sweep: augment grid, sample y, z, theta, tau, and Q."""
@@ -2353,7 +2490,7 @@ class SSDESampler:
             self.z_aug_list[s] = z_aug
             self.is_event_time_list[s] = is_event_time
             self.obs_idx_list[s] = obs_idx
-            self.y_aug_list[s] = self.sample_y_mh(s, y_mh_init)
+            self.y_aug_list[s] = self.sample_y_mh(s, y_mh_init, adapt=adapting)
             self.z_aug_list[s] = self.sample_z_ffbs(s)
             (
                 self.T_true_list[s],
