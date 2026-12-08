@@ -64,6 +64,29 @@ class TestMCMCImprovements(unittest.TestCase):
         info = legacy.one_sweep()
         self.assertTrue(info["adaptation_frozen"])
 
+    def test_theta_preconditioned_mala_adapts_then_freezes(self):
+        sampler = _make_small_ou_sampler(
+            warmup_sweeps=5,
+            theta_mh_config=dict(
+                method="mala",
+                precondition="diagonal",
+                adapt_step_size=True,
+                target_accept=0.574,
+                scale_warmup_start=1,
+            ),
+        )
+        steps = []
+        for _ in range(8):
+            info = sampler.one_sweep()
+            steps.append(info["theta_mh"]["step_size"])
+        self.assertEqual(info["theta_mh"]["method"], "mala")
+        self.assertEqual(info["theta_mh"]["precondition"], "diagonal")
+        # Step size must be strictly frozen after warmup_sweeps=5
+        self.assertEqual(steps[5], steps[6])
+        self.assertEqual(steps[6], steps[7])
+        self.assertIsNotNone(sampler._theta_mala_frozen_scale)
+        self.assertIsNotNone(sampler._theta_mala_frozen_eps)
+
 
 if __name__ == "__main__":
     unittest.main()

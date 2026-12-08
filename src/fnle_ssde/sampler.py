@@ -442,8 +442,21 @@ class SSDESampler:
             }
             allowed_keys = {"max_tree_depth", "step_size", "adapt_step_size"}
         else:
-            prepared = {"method": "mala", "step_size": 0.01}
-            allowed_keys = {"step_size"}
+            precondition = supplied.get("precondition", "none")
+            default_step = 0.4 if (argument_name == "theta_mh_config" and precondition == "diagonal") else 0.01
+            prepared = {"method": "mala", "step_size": default_step}
+            if argument_name == "theta_mh_config":
+                allowed_keys = {
+                    "step_size",
+                    "precondition",
+                    "adapt_step_size",
+                    "target_accept",
+                    "num_steps",
+                    "init_scale",
+                    "scale_warmup_start",
+                }
+            else:
+                allowed_keys = {"step_size"}
         unknown_keys = set(supplied) - allowed_keys
         if unknown_keys:
             unknown = ", ".join(sorted(unknown_keys))
@@ -457,6 +470,26 @@ class SSDESampler:
                 raise ValueError(
                     f"{argument_name}['step_size'] must be finite and positive."
                 )
+        if "precondition" in prepared:
+            valid_precond = {"none", "diagonal"} if argument_name == "theta_mh_config" else {"none"}
+            if prepared["precondition"] not in valid_precond:
+                raise ValueError(f"{argument_name}['precondition'] must be one of {sorted(valid_precond)}.")
+        if "target_accept" in prepared:
+            ta = float(prepared["target_accept"])
+            if not (0.0 < ta < 1.0):
+                raise ValueError(f"{argument_name}['target_accept'] must be in (0, 1).")
+        if "num_steps" in prepared:
+            ns = prepared["num_steps"]
+            if not isinstance(ns, int) or isinstance(ns, bool) or ns < 1:
+                raise ValueError(f"{argument_name}['num_steps'] must be a positive int.")
+        if "init_scale" in prepared:
+            isc = float(prepared["init_scale"])
+            if not math.isfinite(isc) or isc <= 0.0:
+                raise ValueError(f"{argument_name}['init_scale'] must be finite and positive.")
+        if "scale_warmup_start" in prepared:
+            sws = prepared["scale_warmup_start"]
+            if not isinstance(sws, int) or isinstance(sws, bool) or sws < 0:
+                raise ValueError(f"{argument_name}['scale_warmup_start'] must be a non-negative int.")
         return prepared
 
     @staticmethod
@@ -557,10 +590,102 @@ class SSDESampler:
             else None
         )
         self._initializing_nuts = False
+        self._init_theta_mala_state()
         if any(config["method"] == "nuts" and "step_size" not in config
                and not config.get("adapt_step_size", False)
                for config in (self.y_mh_config, self.theta_mh_config)):
             self._initialize_nuts_step_sizes()
+
+    def _use_native_theta_mala(self) -> bool:
+        cfg = self.theta_mh_config
+        return cfg["method"] == "mala" and (
+            cfg.get("precondition", "none") != "none"
+            or cfg.get("adapt_step_size", False)
+            or cfg.get("num_steps", 1) > 1
+        )
+
+    def _init_theta_mala_state(self) -> None:
+        self._theta_mala_welford: Optional[_WelfordDiagonal] = None
+        self._theta_mala_log_eps: float = math.log(float(self.theta_mh_config.get("step_size", 0.4)))
+        self._theta_mala_frozen_eps: Optional[float] = None
+        self._theta_mala_frozen_scale: Optional[torch.Tensor] = None
+        self._theta_mala_adapt_step: int = 0
+        if self._use_native_theta_mala() and self.theta is not None:
+            packed = self._pack_theta(self.theta)
+            dim = sum(t.numel() for t in packed.values())
+            if dim > 0:
+                self._theta_mala_welford = _WelfordDiagonal(
+                    dim, init_scale=float(self.theta_mh_config.get("init_scale", 0.05))
+                )
+
+    @staticmethod
+    def _flatten_packed_dict(
+        packed: Dict[str, torch.Tensor],
+    ) -> Tuple[torch.Tensor, List[str], Dict[str, torch.Size]]:
+        keys = sorted(packed.keys())
+        shapes = {k: packed[k].shape for k in keys}
+        vec = packed[keys[0]].new_empty(sum(packed[k].numel() for k in keys))
+        offset = 0
+        for k in keys:
+            n = packed[k].numel()
+            vec[offset:offset + n] = packed[k].reshape(-1)
+            offset += n
+        return vec, keys, shapes
+
+    @staticmethod
+    def _unflatten_packed_dict(
+        vec: torch.Tensor,
+        keys: List[str],
+        shapes: Dict[str, torch.Size],
+    ) -> Dict[str, torch.Tensor]:
+        out: Dict[str, torch.Tensor] = {}
+        offset = 0
+        for k in keys:
+            n = math.prod(shapes[k])
+            out[k] = vec[offset:offset + n].reshape(shapes[k])
+            offset += n
+        return out
+
+    def _native_preconditioned_mala_step(
+        self,
+        logp_fn: Any,
+        q_cur: torch.Tensor,
+        step_size: float,
+        scale: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float, bool]:
+        """One exact preconditioned MALA transition for fixed (step_size, scale)."""
+        q_cur = q_cur.detach().clone().requires_grad_(True)
+        lp_cur = logp_fn(q_cur)
+        if not torch.isfinite(lp_cur):
+            return q_cur.detach(), 0.0, False
+        (grad_cur,) = torch.autograd.grad(lp_cur, q_cur)
+        if not torch.all(torch.isfinite(grad_cur)):
+            return q_cur.detach(), 0.0, False
+
+        s2 = scale * scale
+        mu_cur = q_cur.detach() + 0.5 * (step_size ** 2) * s2 * grad_cur.detach()
+        noise = torch.randn(
+            q_cur.shape, dtype=q_cur.dtype, device="cpu", generator=self.rng
+        ).to(device=q_cur.device)
+        q_prop = (mu_cur + step_size * scale * noise).detach().requires_grad_(True)
+
+        lp_prop = logp_fn(q_prop)
+        if not torch.isfinite(lp_prop):
+            return q_cur.detach(), 0.0, False
+        (grad_prop,) = torch.autograd.grad(lp_prop, q_prop)
+        if not torch.all(torch.isfinite(grad_prop)):
+            return q_cur.detach(), 0.0, False
+
+        mu_prop = q_prop.detach() + 0.5 * (step_size ** 2) * s2 * grad_prop.detach()
+        inv_sd = 1.0 / (step_size * scale)
+        log_q_rev = -0.5 * torch.sum(((q_cur.detach() - mu_prop) * inv_sd) ** 2)
+        log_q_fwd = -0.5 * torch.sum(((q_prop.detach() - mu_cur) * inv_sd) ** 2)
+        log_alpha = float((lp_prop.detach() + log_q_rev - lp_cur.detach() - log_q_fwd).item())
+        acc_prob = 1.0 if log_alpha >= 0.0 else math.exp(max(log_alpha, -50.0))
+        u = float(torch.rand((), generator=self.rng).item())
+        if math.log(max(u, 1e-30)) < log_alpha:
+            return q_prop.detach(), acc_prob, True
+        return q_cur.detach(), acc_prob, False
 
     def _initialize_nuts_step_sizes(self) -> None:
         """Tune once on the initial observation grid, retaining the sampled state."""
@@ -1415,7 +1540,7 @@ class SSDESampler:
         self._last_y_mh_diagnostics[s] = diagnostics
         return samples["y_aug"]
 
-    def sample_theta_mh(self) -> torch.Tensor:
+    def sample_theta_mh(self, *, adapt: bool = False) -> torch.Tensor:
         """Apply the selected MH transition to the non-fixed theta coordinates."""
         for s in range(self.S):
             if self.T_all_list[s] is None or self.z_aug_list[s] is None or self.y_aug_list[s] is None:
@@ -1433,6 +1558,9 @@ class SSDESampler:
             }
             return self.theta.clone()
 
+        if self._use_native_theta_mala():
+            return self._sample_theta_native_mala(adapt=adapt)
+
         def theta_potential_fn(params: Dict[str, torch.Tensor]) -> torch.Tensor:
             theta = self._expand_theta(params)
             return -self._logprob_theta_all_series(theta)
@@ -1449,6 +1577,78 @@ class SSDESampler:
             self.theta_nuts_step_size = diagnostics["step_size"]
         self._last_theta_mh_diagnostics = diagnostics
         return self._expand_theta(packed_sample).detach()
+
+    def _sample_theta_native_mala(self, *, adapt: bool = False) -> torch.Tensor:
+        """Run native PyTorch preconditioned MALA for theta (burn-in adaptation only)."""
+        cfg = self.theta_mh_config
+        packed = self._pack_theta(self.theta)
+        vec, keys, shapes = self._flatten_packed_dict(packed)
+        precond = cfg.get("precondition", "none")
+        num_steps = int(cfg.get("num_steps", 1))
+        adapt_eps = bool(cfg.get("adapt_step_size", False)) and adapt
+
+        if self._theta_mala_frozen_eps is not None:
+            cur_eps = self._theta_mala_frozen_eps
+        else:
+            cur_eps = math.exp(self._theta_mala_log_eps)
+
+        if precond == "diagonal":
+            if self._theta_mala_frozen_scale is not None:
+                cur_scale = self._theta_mala_frozen_scale
+            elif self._theta_mala_welford is not None:
+                cur_scale = torch.tensor(
+                    self._theta_mala_welford.scale(),
+                    dtype=vec.dtype,
+                    device=vec.device,
+                )
+            else:
+                cur_scale = torch.ones_like(vec)
+        else:
+            cur_scale = torch.ones_like(vec)
+
+        def logp_vec(v: torch.Tensor) -> torch.Tensor:
+            th = self._expand_theta(self._unflatten_packed_dict(v, keys, shapes))
+            return self._logprob_theta_all_series(th)
+
+        acc_sum = 0.0
+        accepted_any = 0
+        cur_vec = vec
+        for _ in range(num_steps):
+            cur_vec, acc_prob, acc = self._native_preconditioned_mala_step(
+                logp_vec, cur_vec, cur_eps, cur_scale
+            )
+            acc_sum += acc_prob
+            accepted_any += int(acc)
+        mean_acc = acc_sum / num_steps
+
+        if adapt:
+            if precond == "diagonal" and self._theta_mala_welford is not None:
+                start_at = int(cfg.get("scale_warmup_start", 150))
+                if self._sweep_count >= start_at:
+                    self._theta_mala_welford.update(cur_vec.detach().cpu().double().numpy())
+            if adapt_eps:
+                self._theta_mala_log_eps = _robbins_monro_log_step_update(
+                    self._theta_mala_log_eps,
+                    mean_acc,
+                    float(cfg.get("target_accept", 0.574)),
+                    self._theta_mala_adapt_step,
+                    gamma0=0.2,
+                    low=1e-4,
+                    high=5.0,
+                )
+                self._theta_mala_adapt_step += 1
+
+        self._last_theta_mh_diagnostics = {
+            "method": "mala",
+            "precondition": precond,
+            "num_steps": num_steps,
+            "step_size": float(cur_eps),
+            "mean_accept_prob": float(mean_acc),
+            "acceptance_rate": float(accepted_any / num_steps),
+            "divergences": [],
+            "adapt_step_size": bool(adapt_eps),
+        }
+        return self._expand_theta(self._unflatten_packed_dict(cur_vec, keys, shapes)).detach()
 
     def sample_log_tau(self) -> torch.Tensor:
         """
@@ -1811,6 +2011,19 @@ class SSDESampler:
     def freeze_adaptation(self) -> None:
         """Permanently freeze all burn-in adaptation state to preserve invariance."""
         self._adaptation_frozen = True
+        if getattr(self, "_use_native_theta_mala", lambda: False)():
+            if self._theta_mala_frozen_eps is None:
+                self._theta_mala_frozen_eps = math.exp(self._theta_mala_log_eps)
+            if (
+                self.theta_mh_config.get("precondition", "none") == "diagonal"
+                and self._theta_mala_frozen_scale is None
+                and self._theta_mala_welford is not None
+            ):
+                self._theta_mala_frozen_scale = torch.tensor(
+                    self._theta_mala_welford.scale(),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
 
     def one_sweep(self, *, adapt: Optional[bool] = None) -> Dict[str, Any]:
         """Run one MCMC sweep: augment grid, sample y, z, theta, tau, and Q."""
@@ -1869,7 +2082,7 @@ class SSDESampler:
                 }
             )
 
-        self.theta = self.sample_theta_mh()
+        self.theta = self.sample_theta_mh(adapt=adapting)
         self.log_tau = self.sample_log_tau()
         self.Q = self.sample_Q()
         self._refresh_uniformization()
