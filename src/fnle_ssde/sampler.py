@@ -2300,10 +2300,10 @@ class SSDESampler:
     def sample_jump_times_mh(self, s: int, *, adapt: bool = False) -> Dict[str, Any]:
         """Model-agnostic local jump-time shift MH on the pruned grid (T_obs U T_true).
 
-        Moves each true jump time tau_j (and its state y(tau_j)) via symmetric Gaussian
-        time proposals (crossing observation times cleanly) paired with drift-informed
-        local Gaussian bridge proposals. Strictly preserves detailed balance when
-        shift_sd is fixed.
+        Moves each true jump time t_true_j (and its state y(t_true_j)) via symmetric
+        Gaussian time proposals (crossing observation times cleanly) paired with
+        drift-informed local Gaussian bridge proposals. Strictly preserves detailed
+        balance when shift_sd is fixed.
         """
         cfg = self.jump_shift_config
         T_true = self.T_true_list[s]
@@ -2348,22 +2348,22 @@ class SSDESampler:
         for _ in range(n_steps):
             for j in range(m):
                 attempted += 1
-                tau_old = float(T_true_cur[j].item())
+                t_true_old = float(T_true_cur[j].item())
                 low = float(T_true_cur[j - 1].item()) if j > 0 else t_min
                 high = float(T_true_cur[j + 1].item()) if j + 1 < m else t_max
 
-                if np.min(np.abs(T_obs_np - tau_old)) < eps_guard:
+                if np.min(np.abs(T_obs_np - t_true_old)) < eps_guard:
                     continue
 
                 delta = float(torch.randn((), generator=self.rng).item()) * cur_sd
-                tau_new = tau_old + delta
-                if tau_new <= low + eps_guard or tau_new >= high - eps_guard:
+                t_true_new = t_true_old + delta
+                if t_true_new <= low + eps_guard or t_true_new >= high - eps_guard:
                     continue
-                if np.min(np.abs(T_obs_np - tau_new)) < eps_guard:
+                if np.min(np.abs(T_obs_np - t_true_new)) < eps_guard:
                     continue
 
-                k_old = int(np.searchsorted(T_obs_np, tau_old, side="right")) - 1
-                k_new = int(np.searchsorted(T_obs_np, tau_new, side="right")) - 1
+                k_old = int(np.searchsorted(T_obs_np, t_true_old, side="right")) - 1
+                k_new = int(np.searchsorted(T_obs_np, t_true_new, side="right")) - 1
 
                 t_l_old = max(low, float(T_obs_np[k_old]))
                 y_l_old = y_jump_cur[j - 1] if (j > 0 and low > float(T_obs_np[k_old])) else y_obs_cur[k_old]
@@ -2379,10 +2379,10 @@ class SSDESampler:
                 z_after = int(z_true[j + 1].item())
 
                 m_old, v_old = self._drift_bridge_moments(
-                    y_l_old, y_r_old, tau_old - t_l_old, t_r_old - tau_old, z_before, z_after
+                    y_l_old, y_r_old, t_true_old - t_l_old, t_r_old - t_true_old, z_before, z_after
                 )
                 m_new, v_new = self._drift_bridge_moments(
-                    y_l_new, y_r_new, tau_new - t_l_new, t_r_new - tau_new, z_before, z_after
+                    y_l_new, y_r_new, t_true_new - t_l_new, t_r_new - t_true_new, z_before, z_after
                 )
 
                 y_old_j = y_jump_cur[j]
@@ -2426,10 +2426,12 @@ class SSDESampler:
                     fixed_t.append(high)
                     fixed_y.append(y_jump_cur[j + 1])
 
-                def _seg_logprob(tau_val: float, y_val: torch.Tensor) -> float:
-                    pos = int(np.searchsorted(fixed_t, tau_val))
+                def _build_seg_tensors(
+                    t_true_val: float, y_val: torch.Tensor
+                ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                    pos = int(np.searchsorted(fixed_t, t_true_val))
                     ts = torch.tensor(
-                        fixed_t[:pos] + [tau_val] + fixed_t[pos:],
+                        fixed_t[:pos] + [t_true_val] + fixed_t[pos:],
                         dtype=self.time_dtype,
                         device=self.device,
                     )
@@ -2439,21 +2441,27 @@ class SSDESampler:
                         dtype=torch.long,
                         device=self.device,
                     )
-                    lp = self._evaluate_batched_transition_logprobs(
-                        ys[:-1], ys[1:], self.theta[regs], ts.diff().to(dtype=self.dtype)
-                    )
-                    return float(lp.sum().item())
+                    return ys[:-1], ys[1:], regs, ts.diff().to(dtype=self.dtype)
 
-                lp_old = _seg_logprob(tau_old, y_old_j)
-                lp_new = _seg_logprob(tau_new, y_new_j)
+                y0_old, y1_old, regs_old, dt_old = _build_seg_tensors(t_true_old, y_old_j)
+                y0_new, y1_new, regs_new, dt_new = _build_seg_tensors(t_true_new, y_new_j)
+                n_seg = int(dt_old.shape[0])
+                lp_both = self._evaluate_batched_transition_logprobs(
+                    torch.cat([y0_old, y0_new], dim=0),
+                    torch.cat([y1_old, y1_new], dim=0),
+                    self.theta[torch.cat([regs_old, regs_new], dim=0)],
+                    torch.cat([dt_old, dt_new], dim=0),
+                )
+                lp_old = float(lp_both[:n_seg].sum().item())
+                lp_new = float(lp_both[n_seg:].sum().item())
                 if not (math.isfinite(lp_old) and math.isfinite(lp_new)):
                     continue
 
-                log_prior_ratio = (Q_diag[z_before] - Q_diag[z_after]) * (tau_new - tau_old)
+                log_prior_ratio = (Q_diag[z_before] - Q_diag[z_after]) * (t_true_new - t_true_old)
                 log_alpha = (lp_new - lp_old) + log_prior_ratio + (log_q_old - log_q_new)
                 u = float(torch.rand((), generator=self.rng).item())
                 if math.log(max(u, 1e-30)) < log_alpha:
-                    T_true_cur[j] = tau_new
+                    T_true_cur[j] = t_true_new
                     y_jump_cur[j] = y_new_j
                     accepted += 1
 
