@@ -87,6 +87,34 @@ class TestMCMCImprovements(unittest.TestCase):
         self.assertIsNotNone(sampler._theta_mala_frozen_scale)
         self.assertIsNotNone(sampler._theta_mala_frozen_eps)
 
+    def test_theta_nuts_default_external_rm_adapts_then_freezes(self):
+        # Default theta_mh_config uses NUTS with burn-in external Robbins-Monro adaptation
+        sampler = _make_small_ou_sampler(
+            warmup_sweeps=5,
+            theta_mh_config=dict(method="nuts", max_tree_depth=2, step_size=0.05),
+        )
+        self.assertTrue(sampler.theta_mh_config["adapt_step_size"])
+        self.assertAlmostEqual(sampler.theta_mh_config["target_accept"], 0.8)
+        steps = []
+        adapt_flags = []
+        for _ in range(8):
+            info = sampler.one_sweep()
+            steps.append(info["theta_mh"]["step_size"])
+            adapt_flags.append(info["theta_mh"]["adapt_step_size"])
+        self.assertEqual(adapt_flags, [True, True, True, True, True, False, False, False])
+        # Step size must evolve during burn-in and be strictly frozen after warmup_sweeps=5
+        self.assertNotEqual(steps[0], steps[4])
+        self.assertEqual(steps[5], steps[6])
+        self.assertEqual(steps[6], steps[7])
+
+        # With warmup_sweeps=0, default theta NUTS stays fixed (legacy compatible)
+        legacy = _make_small_ou_sampler(
+            warmup_sweeps=0,
+            theta_mh_config=dict(method="nuts", max_tree_depth=2, step_size=0.05),
+        )
+        legacy_steps = [legacy.one_sweep()["theta_mh"]["step_size"] for _ in range(3)]
+        self.assertEqual(legacy_steps, [0.05, 0.05, 0.05])
+
     def test_jump_time_shift_mh_moves_jumps_and_freezes(self):
         sampler = _make_small_ou_sampler(
             warmup_sweeps=4,

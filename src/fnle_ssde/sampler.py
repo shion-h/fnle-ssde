@@ -459,11 +459,25 @@ class SSDESampler:
                 f'{argument_name}["method"] must be either "nuts" or "mala".'
             )
         if method == "nuts":
-            prepared = {
-                "method": "nuts",
-                "max_tree_depth": 4,
-            }
-            allowed_keys = {"max_tree_depth", "step_size", "adapt_step_size"}
+            if argument_name == "theta_mh_config":
+                prepared = {
+                    "method": "nuts",
+                    "max_tree_depth": 4,
+                    "adapt_step_size": True,
+                    "target_accept": 0.8,
+                }
+                allowed_keys = {
+                    "max_tree_depth",
+                    "step_size",
+                    "adapt_step_size",
+                    "target_accept",
+                }
+            else:
+                prepared = {
+                    "method": "nuts",
+                    "max_tree_depth": 4,
+                }
+                allowed_keys = {"max_tree_depth", "step_size", "adapt_step_size"}
         else:
             precondition = supplied.get("precondition", "none")
             if argument_name == "theta_mh_config":
@@ -659,12 +673,20 @@ class SSDESampler:
             if self.theta_mh_config["method"] == "nuts" and "step_size" in self.theta_mh_config
             else None
         )
+        self._theta_nuts_adapt_step: int = 0
         self._initializing_nuts = False
         self._init_theta_mala_state()
         self._init_y_mala_state()
-        if any(config["method"] == "nuts" and "step_size" not in config
-               and not config.get("adapt_step_size", False)
-               for config in (self.y_mh_config, self.theta_mh_config)):
+        need_y_nuts_init = (
+            self.y_mh_config["method"] == "nuts"
+            and "step_size" not in self.y_mh_config
+            and not self.y_mh_config.get("adapt_step_size", False)
+        )
+        need_theta_nuts_init = (
+            self.theta_mh_config["method"] == "nuts"
+            and "step_size" not in self.theta_mh_config
+        )
+        if need_y_nuts_init or need_theta_nuts_init:
             self._initialize_nuts_step_sizes()
 
     def _use_native_y_mala(self) -> bool:
@@ -820,8 +842,7 @@ class SSDESampler:
                     and not self.y_mh_config.get("adapt_step_size", False)):
                 for s in range(self.S):
                     self.y_aug_list[s] = self.sample_y_mh(s, self.y_aug_list[s])
-            if (self.theta_mh_config["method"] == "nuts" and "step_size" not in self.theta_mh_config
-                    and not self.theta_mh_config.get("adapt_step_size", False)):
+            if self.theta_mh_config["method"] == "nuts" and "step_size" not in self.theta_mh_config:
                 self.theta = self.sample_theta_mh()
         finally:
             self._initializing_nuts = False
@@ -1757,16 +1778,59 @@ class SSDESampler:
             theta = self._expand_theta(params)
             return -self._logprob_theta_all_series(theta)
 
+        if method == "nuts":
+            # Keep Pyro's internal adapt_step_size=False during MCMC sweeps so
+            # _find_reasonable_step_size() is not re-run every sweep. Instead,
+            # perform lightweight external Robbins-Monro adaptation during burn-in.
+            pyro_adapt = bool(self._initializing_nuts)
+            cur_step = self.theta_nuts_step_size
+            run_cfg = (
+                dict(self.theta_mh_config, step_size=cur_step)
+                if cur_step is not None and not pyro_adapt
+                else self.theta_mh_config
+            )
+            packed_sample, diagnostics = self._run_mh_transition(
+                potential_fn=theta_potential_fn,
+                initial_params=self._pack_theta(self.theta),
+                config=run_cfg,
+                adapt_step_size=pyro_adapt,
+            )
+            if self._initializing_nuts:
+                self.theta_nuts_step_size = float(diagnostics["step_size"])
+            else:
+                adapt_nuts = (
+                    bool(adapt)
+                    and bool(self.theta_mh_config.get("adapt_step_size", True))
+                    and not self._adaptation_frozen
+                )
+                diagnostics["adapt_step_size"] = adapt_nuts
+                if adapt_nuts:
+                    acc = float(diagnostics.get("mean_accept_prob", float("nan")))
+                    if math.isfinite(acc):
+                        base_step = (
+                            self.theta_nuts_step_size
+                            if self.theta_nuts_step_size is not None
+                            else float(diagnostics["step_size"])
+                        )
+                        self._theta_nuts_adapt_step += 1
+                        new_log_step = _robbins_monro_log_step_update(
+                            math.log(base_step),
+                            acc,
+                            float(self.theta_mh_config.get("target_accept", 0.8)),
+                            self._theta_nuts_adapt_step,
+                            low=1e-4,
+                            high=1.0,
+                        )
+                        self.theta_nuts_step_size = math.exp(new_log_step)
+            self._last_theta_mh_diagnostics = diagnostics
+            return self._expand_theta(packed_sample).detach()
+
         packed_sample, diagnostics = self._run_mh_transition(
             potential_fn=theta_potential_fn,
             initial_params=self._pack_theta(self.theta),
-            config=(dict(self.theta_mh_config, step_size=self.theta_nuts_step_size)
-                    if self.theta_nuts_step_size is not None and not self.theta_mh_config.get("adapt_step_size", False)
-                    else self.theta_mh_config),
-            adapt_step_size=self._initializing_nuts or self.theta_mh_config.get("adapt_step_size", False),
+            config=self.theta_mh_config,
+            adapt_step_size=False,
         )
-        if self._initializing_nuts:
-            self.theta_nuts_step_size = diagnostics["step_size"]
         self._last_theta_mh_diagnostics = diagnostics
         return self._expand_theta(packed_sample).detach()
 
