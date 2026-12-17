@@ -202,6 +202,129 @@ class TestFNLEImprovements(unittest.TestCase):
         torch.testing.assert_close(recovered, phys, rtol=1e-6, atol=1e-6)
         self.assertGreaterEqual(rescaler_1x.recommended_max_n_steps(0.01), 1)
 
+    def test_ref_noise_per_dim_and_std_scaling(self):
+        from fnle_ssde.dynamics import ReparametrizedGeneExpressionCLEDynamics
+
+        dyn = ReparametrizedGeneExpressionCLEDynamics(dt=0.01, device="cpu", state_upper_bound=1e4)
+        low = torch.tensor([50.0, 0.5, 0.001, 0.5, 0.01]).log()
+        high = torch.tensor([400.0, 1.5, 0.010, 1.5, 0.10]).log()
+        prior = torch.distributions.Independent(torch.distributions.Uniform(low, high), 1)
+        nle = NLEEstimator(dyn, sampling_dist=prior, device="cpu", target_type="scaled_dx")
+
+        # Synthetic 2D CLE-scale trajectory: M ~ [100, 260], Y ~ [0.5, 1.3]
+        t_obs = torch.linspace(0.0, 1.0, 21)
+        x_obs = torch.stack(
+            [
+                180.0 + 60.0 * torch.sin(2.0 * torch.pi * t_obs),
+                0.9 + 0.3 * torch.cos(2.0 * torch.pi * t_obs),
+            ],
+            dim=-1,
+        )
+        expected = 0.32 * x_obs.std(dim=0, unbiased=True)
+        resolved = nle._resolve_ref_noise(
+            0.32,
+            reference_states=x_obs,
+            ref_noise_scale="std",
+            dtype=x_obs.dtype,
+            device=x_obs.device,
+        )
+        torch.testing.assert_close(resolved, expected, rtol=1e-6, atol=1e-6)
+
+        # Direct per-dim vector and validation checks
+        vec = nle._resolve_ref_noise(
+            [10.0, 0.05],
+            reference_states=x_obs,
+            ref_noise_scale="absolute",
+            dtype=x_obs.dtype,
+            device=x_obs.device,
+        )
+        torch.testing.assert_close(vec, torch.tensor([10.0, 0.05]))
+        with self.assertRaises(ValueError):
+            nle._resolve_ref_noise(
+                [1.0, 2.0, 3.0],
+                reference_states=x_obs,
+                ref_noise_scale="absolute",
+                dtype=x_obs.dtype,
+                device=x_obs.device,
+            )
+        with self.assertRaises(ValueError):
+            nle._resolve_ref_noise(
+                -0.1,
+                reference_states=x_obs,
+                ref_noise_scale="std",
+                dtype=x_obs.dtype,
+                device=x_obs.device,
+            )
+
+        # Both vectorized and non-vectorized generation work with ref_noise_scale='std'
+        torch.manual_seed(0)
+        xt_v, ctx_v = nle.generate_training_data(
+            n_params=128,
+            x_ref=x_obs,
+            ref_noize=0.32,
+            max_n_steps=5,
+            samples_per_theta=1,
+            step_sampling="log_continuous",
+            vectorized=True,
+            ref_noise_scale="std",
+        )
+        self.assertEqual(xt_v.shape, (128, 2))
+        self.assertTrue(torch.isfinite(xt_v).all())
+        self.assertTrue(torch.isfinite(ctx_v).all())
+
+        xt_s, ctx_s = nle.generate_training_data(
+            n_params=8,
+            x_ref=x_obs,
+            ref_noize=0.32,
+            max_n_steps=5,
+            samples_per_theta=1,
+            vectorized=False,
+            ref_noise_scale="std",
+        )
+        self.assertEqual(xt_s.shape, (8, 2))
+        self.assertTrue(torch.isfinite(xt_s).all())
+
+        # train() with x_obs + ref_noise_scale='std' saves resolved vector in metadata
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "cle_nle.pt"
+            nle_tr = NLEEstimator(
+                dyn,
+                sampling_dist=prior,
+                device="cpu",
+                model_cache_path=cache_path,
+                target_type="scaled_dx",
+                target_transform="asinh",
+                num_transforms=2,
+                num_bins=5,
+                hidden_features=16,
+                use_fixed_shape_spline=True,
+            )
+            ref_times = torch.linspace(0.0, 1.0, 41)
+            nle_tr.train(
+                obs_times=t_obs,
+                x_obs=x_obs,
+                reference_times=ref_times,
+                n_params=64,
+                ref_noize=0.32,
+                ref_noise_scale="std",
+                max_n_steps=5,
+                samples_per_theta=1,
+                batch_size=32,
+                lr=1e-3,
+                epochs=2,
+                stop_after_epochs=5,
+                step_sampling="log_continuous",
+                vectorized_generation=True,
+            )
+            saved = torch.load(cache_path, map_location="cpu", weights_only=False)
+            self.assertEqual(saved["metadata"]["ref_noise_scale"], "std")
+            torch.testing.assert_close(
+                torch.tensor(saved["metadata"]["ref_noize"]),
+                expected,
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
