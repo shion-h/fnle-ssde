@@ -1,8 +1,10 @@
+from collections import deque
+import math
 import time
 import warnings
 from pathlib import Path
 from tqdm import tqdm
-from typing import Literal, Tuple, List, Union
+from typing import Literal, Sequence, Tuple, List, Union
 import torch
 import pyro.distributions as dist
 from torch.distributions import Independent, Normal
@@ -10,8 +12,10 @@ from scipy.interpolate import CubicSpline
 from sbi.inference import SNLE
 from sbi.neural_nets.factory import likelihood_nn
 from .dynamics import Dynamics
+from .spline import use_fixed_shape_spline_context
 
 PathLike = Union[str, Path]
+RefNoiseLike = Union[float, torch.Tensor, Sequence[float]]
 
 # nflows 0.14 still calls torch.triangular_solve inside LU transforms.
 # This is a dependency-level deprecation warning; suppress only that warning.
@@ -34,7 +38,9 @@ class NLEEstimator:
                  density_model: str = "nsf",
                  hidden_features: int = 50,
                  num_transforms: int = 5,
-                 num_bins: int = 10):
+                 num_bins: int = 10,
+                 use_fixed_shape_spline: bool = False,
+                 target_transform: Literal["none", "asinh"] = "none"):
         self.dynamics = dynamics
         self.device = device
         self.estimator = None
@@ -43,10 +49,16 @@ class NLEEstimator:
         self.target_type = target_type
         if self.target_type not in {"x_next", "scaled_dx"}:
             raise ValueError("target_type must be either 'x_next' or 'scaled_dx'.")
+        if target_transform not in {"none", "asinh"}:
+            raise ValueError("target_transform must be 'none' or 'asinh'.")
         self.density_model = density_model
         self.hidden_features = int(hidden_features)
         self.num_transforms = int(num_transforms)
         self.num_bins = int(num_bins)
+        self.use_fixed_shape_spline = bool(use_fixed_shape_spline)
+        self.target_transform = target_transform
+        self.target_transform_center: torch.Tensor | None = None
+        self.target_transform_scale: torch.Tensor | None = None
         
         if sampling_dist is None:
             self.sampling_dist = dist.MultivariateNormal(
@@ -59,16 +71,55 @@ class NLEEstimator:
         if self.model_cache_path is not None and self.model_cache_path.exists():
             self.load_model(self.model_cache_path)
     
+    def _resolve_ref_noise(
+            self,
+            ref_noize: RefNoiseLike,
+            *,
+            reference_states: torch.Tensor,
+            ref_noise_scale: Literal["absolute", "std"] = "absolute",
+            dtype: torch.dtype,
+            device: torch.device) -> torch.Tensor:
+        """Resolve scalar or per-dimension ref_noize into a (state_dim,) tensor."""
+        if ref_noise_scale not in {"absolute", "std"}:
+            raise ValueError("ref_noise_scale must be 'absolute' or 'std'.")
+        if isinstance(ref_noize, torch.Tensor):
+            noise = ref_noize.detach().to(device=device, dtype=dtype)
+        else:
+            noise = torch.as_tensor(ref_noize, device=device, dtype=dtype)
+        if noise.ndim == 0:
+            noise = noise.expand(self.dynamics.x_dim).clone()
+        elif noise.ndim != 1 or noise.shape[0] != self.dynamics.x_dim:
+            raise ValueError(
+                "ref_noize must be a scalar or 1D sequence/tensor of length "
+                f"state_dim={self.dynamics.x_dim}, got shape {tuple(noise.shape)}."
+            )
+        if not torch.isfinite(noise).all() or (noise < 0).any():
+            raise ValueError("ref_noize must be finite and nonnegative.")
+        if ref_noise_scale == "std":
+            states = reference_states.detach().to(device=device, dtype=dtype)
+            if states.ndim != 2 or states.shape[1] != self.dynamics.x_dim:
+                raise ValueError(
+                    "reference_states must have shape (num_points, state_dim) with "
+                    f"state_dim={self.dynamics.x_dim}."
+                )
+            if states.shape[0] > 1:
+                scale = states.std(dim=0, unbiased=True).clamp_min(1e-6)
+            else:
+                scale = torch.ones(self.dynamics.x_dim, device=device, dtype=dtype)
+            noise = noise * scale
+        return noise
+
     def generate_training_data_one_theta(
             self, 
             theta: torch.Tensor, 
             x_ref: torch.Tensor, 
-            ref_noize: float,
+            ref_noize: RefNoiseLike,
             max_n_steps: int | None = None,
             n_transitions: int | None = None,
             state_clamp_bounds: tuple[float | None, float | None] | None = (0.0, 1e4),
             noisy_init_strategy: Literal["clamp", "resample"] = "clamp",
             max_noisy_init_attempts: int = 1000,
+            ref_noise_scale: Literal["absolute", "std"] = "absolute",
             ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         """
         Generate training data for one parameter sample.
@@ -97,6 +148,14 @@ class NLEEstimator:
                 f"state_dim={self.dynamics.x_dim}."
             )
 
+        resolved_ref_noise = self._resolve_ref_noise(
+            ref_noize,
+            reference_states=x_ref,
+            ref_noise_scale=ref_noise_scale,
+            dtype=x_ref.dtype,
+            device=x_ref.device,
+        )
+
         if n_transitions is None:
             ref_indices = range(1, len(x_ref))
         else:
@@ -108,7 +167,7 @@ class NLEEstimator:
                 max_noisy_init_attempts if noisy_init_strategy == "resample" else 1
             )
             for _ in range(attempts):
-                x_init = x_ref_value + torch.randn_like(x_ref_value) * ref_noize
+                x_init = x_ref_value + torch.randn_like(x_ref_value) * resolved_ref_noise
                 if (
                     noisy_init_strategy == "clamp"
                     or self._is_within_bounds(x_init, state_clamp_bounds)
@@ -160,12 +219,16 @@ class NLEEstimator:
             self, 
             n_params: int, 
             x_ref: torch.Tensor, 
-            ref_noize: float,
+            ref_noize: RefNoiseLike,
             max_n_steps: int | None = None,
             samples_per_theta: int | None = None,
             state_clamp_bounds: tuple[float | None, float | None] | None = (0.0, 1e4),
             noisy_init_strategy: Literal["clamp", "resample"] = "clamp",
             max_noisy_init_attempts: int = 1000,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"] = "uniform",
+            vectorized: bool = False,
+            vectorized_batch_size: int = 32768,
+            ref_noise_scale: Literal["absolute", "std"] = "absolute",
             ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Generate complete training dataset.
@@ -173,15 +236,23 @@ class NLEEstimator:
         Args:
             n_params: Number of parameter samples
             x_ref: Reference trajectories for training
-            ref_noize: Noise level for initial conditions
+            ref_noize: Scalar or per-dimension noise level for initial conditions
             max_n_steps: If None, simulate one step and do not condition on n_steps.
-                If an int, sample n_steps uniformly from 1..max_n_steps and append
-                the sampled value to the context.
+                If an int, sample n_steps from 1..max_n_steps according to
+                ``step_sampling`` and append the sampled value to the context.
             samples_per_theta: Number of transitions generated per parameter sample.
                 If None, use all adjacent reference states for each theta. Set to 1
                 to train on one transition per sampled theta.
             state_clamp_bounds: Optional bounds applied to noisy initial states.
                 Subsequent states are constrained by the Dynamics instance.
+            step_sampling: Step-count sampling distribution ('uniform', 'log_uniform',
+                or 'log_continuous').
+            vectorized: If True, simulate transitions in vectorized tensor chunks
+                instead of a per-sample Python loop.
+            vectorized_batch_size: Chunk size used when ``vectorized=True``.
+            ref_noise_scale: ``'absolute'`` uses ``ref_noize`` directly; ``'std'``
+                multiplies ``ref_noize`` by the per-dimension standard deviation
+                of the reference states.
         """
         all_xt = []
         all_ctx = []
@@ -197,6 +268,34 @@ class NLEEstimator:
             raise ValueError("noisy_init_strategy must be 'clamp' or 'resample'.")
         if max_noisy_init_attempts < 1:
             raise ValueError("max_noisy_init_attempts must be positive.")
+        if step_sampling not in {"uniform", "log_uniform", "log_continuous"}:
+            raise ValueError(
+                "step_sampling must be 'uniform', 'log_uniform', or 'log_continuous'."
+            )
+        if vectorized_batch_size < 1:
+            raise ValueError("vectorized_batch_size must be positive.")
+
+        resolved_ref_noise = self._resolve_ref_noise(
+            ref_noize,
+            reference_states=x_ref,
+            ref_noise_scale=ref_noise_scale,
+            dtype=x_ref.dtype,
+            device=x_ref.device,
+        )
+
+        if vectorized:
+            return self._generate_training_data_vectorized(
+                n_params=n_params,
+                x_ref=x_ref,
+                ref_noize=resolved_ref_noise,
+                max_n_steps=max_n_steps,
+                samples_per_theta=samples_per_theta,
+                state_clamp_bounds=state_clamp_bounds,
+                noisy_init_strategy=noisy_init_strategy,
+                max_noisy_init_attempts=max_noisy_init_attempts,
+                step_sampling=step_sampling,
+                batch_size=vectorized_batch_size,
+            )
         
         print(f"Generating training data from {n_params} parameter samples...")
         for _ in tqdm(range(n_params)):
@@ -204,12 +303,13 @@ class NLEEstimator:
             xt_chunk, ctx_chunk = self.generate_training_data_one_theta(
                 theta,
                 x_ref,
-                ref_noize,
+                resolved_ref_noise,
                 max_n_steps,
                 n_transitions=samples_per_theta,
                 state_clamp_bounds=state_clamp_bounds,
                 noisy_init_strategy=noisy_init_strategy,
                 max_noisy_init_attempts=max_noisy_init_attempts,
+                ref_noise_scale="absolute",
             )
             all_xt.extend(xt_chunk)
             all_ctx.extend(ctx_chunk)
@@ -218,6 +318,129 @@ class NLEEstimator:
         ctx_data = torch.stack(all_ctx).to(self.device)
 
         return xt_data, ctx_data
+
+    def _sample_n_steps_batch(
+            self,
+            size: int,
+            max_n_steps: int | None,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"],
+            device: torch.device,
+            dtype: torch.dtype) -> torch.Tensor:
+        if max_n_steps is None:
+            return torch.ones(size, device=device, dtype=dtype)
+        if step_sampling == "uniform":
+            return torch.randint(1, max_n_steps + 1, (size,), device=device).to(dtype)
+        u = torch.rand(size, device=device, dtype=torch.float64)
+        if step_sampling == "log_uniform":
+            return (u * math.log(max_n_steps + 1)).exp().floor().clamp(max=max_n_steps).to(dtype)
+        # log_continuous: continuous log-uniform on [1, max_n_steps]
+        return (u * math.log(max_n_steps)).exp().clamp(1.0, float(max_n_steps)).to(dtype)
+
+    def _simulate_batch(
+            self,
+            x_init: torch.Tensor,
+            theta: torch.Tensor,
+            n_steps: torch.Tensor) -> torch.Tensor:
+        """Vectorized Euler-Maruyama simulator supporting fractional final substeps."""
+        result = x_init.clone()
+        dt = float(self.dynamics.dt)
+        elapsed = n_steps.to(dtype=x_init.dtype, device=x_init.device) * dt
+        physical = self.dynamics.to_physical_theta(theta)
+        drift_theta, diffusion_theta = self.dynamics.split_theta(physical)
+        total_steps = math.ceil(float(elapsed.max().item()) / dt)
+        for step in range(total_steps):
+            h = (elapsed - step * dt).clamp(0.0, dt)
+            active = h > 0
+            if not torch.any(active):
+                break
+            state = result[active]
+            h_act = h[active].unsqueeze(-1)
+            drift = self.dynamics.drift(state, drift_theta[active])
+            diffusion = self.dynamics.diffusion(state, diffusion_theta[active])
+            noise = torch.randn(
+                (state.shape[0], diffusion.shape[-1], 1),
+                device=state.device,
+                dtype=state.dtype,
+            )
+            increment = (diffusion @ noise).squeeze(-1) * h_act.sqrt()
+            result[active] = self.dynamics.constrain_state(state + h_act * drift + increment)
+        if not torch.isfinite(result).all():
+            raise RuntimeError("Nonfinite simulator endpoint encountered during batch simulation.")
+        return result
+
+    def _generate_training_data_vectorized(
+            self,
+            *,
+            n_params: int,
+            x_ref: torch.Tensor,
+            ref_noize: RefNoiseLike,
+            max_n_steps: int | None,
+            samples_per_theta: int | None,
+            state_clamp_bounds: tuple[float | None, float | None] | None,
+            noisy_init_strategy: Literal["clamp", "resample"],
+            max_noisy_init_attempts: int,
+            step_sampling: Literal["uniform", "log_uniform", "log_continuous"],
+            batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        transitions_per_theta = (len(x_ref) - 1) if samples_per_theta is None else samples_per_theta
+        total_samples = n_params * transitions_per_theta
+        x_ref_dev = x_ref.to(self.device)
+        dtype = x_ref_dev.dtype
+        dev = x_ref_dev.device
+        ref_noise_dev = self._resolve_ref_noise(
+            ref_noize,
+            reference_states=x_ref_dev,
+            ref_noise_scale="absolute",
+            dtype=dtype,
+            device=dev,
+        )
+        bounds = self._normalize_bounds(state_clamp_bounds, argument_name="state_clamp_bounds")
+        xt_chunks = []
+        ctx_chunks = []
+
+        generated = 0
+        while generated < total_samples:
+            chunk = min(batch_size, total_samples - generated)
+            # Draw theta per transition (when samples_per_theta==1 this is 1:1;
+            # otherwise repeat each sampled theta transitions_per_theta times).
+            if transitions_per_theta == 1:
+                theta = self.sampling_dist.sample((chunk,)).to(device=dev, dtype=dtype)
+            else:
+                n_th = math.ceil(chunk / transitions_per_theta)
+                theta_base = self.sampling_dist.sample((n_th,)).to(device=dev, dtype=dtype)
+                theta = theta_base.repeat_interleave(transitions_per_theta, dim=0)[:chunk]
+
+            ref_idx = torch.randint(0, len(x_ref_dev) - 1, (chunk,), device=dev)
+            base_x = x_ref_dev[ref_idx]
+            x_init = base_x + torch.randn_like(base_x) * ref_noise_dev
+            if noisy_init_strategy == "resample" and bounds is not None:
+                lo, hi = bounds
+                for _ in range(max_noisy_init_attempts):
+                    bad = torch.zeros(chunk, dtype=torch.bool, device=dev)
+                    if lo is not None:
+                        bad |= (x_init < lo).any(dim=-1)
+                    if hi is not None:
+                        bad |= (x_init > hi).any(dim=-1)
+                    if not torch.any(bad):
+                        break
+                    x_init[bad] = base_x[bad] + torch.randn_like(base_x[bad]) * ref_noise_dev
+                else:
+                    raise RuntimeError(
+                        "Could not draw noisy initial states inside state_clamp_bounds."
+                    )
+            elif noisy_init_strategy == "clamp":
+                x_init = self._clamp_to_bounds(
+                    x_init, state_clamp_bounds, argument_name="state_clamp_bounds"
+                )
+
+            n_steps = self._sample_n_steps_batch(
+                chunk, max_n_steps, step_sampling, device=dev, dtype=dtype
+            )
+            x_next = self._simulate_batch(x_init, theta, n_steps)
+            xt_chunks.append(self._x_next_to_target(x_prev=x_init, x_next=x_next, n_steps=n_steps))
+            ctx_chunks.append(self._build_transition_context(theta, x_init, n_steps))
+            generated += chunk
+
+        return torch.cat(xt_chunks, dim=0), torch.cat(ctx_chunks, dim=0)
     
     @classmethod
     def build_spline_reference_path(
@@ -267,7 +490,7 @@ class NLEEstimator:
         )
 
     def train(self, x_ref: torch.Tensor | None = None, n_params: int = 500,
-              ref_noize: float = 0.02,
+              ref_noize: RefNoiseLike = 0.02,
               max_n_steps: int | None = None,
               batch_size: int = 256, lr: float = 5e-4, 
               epochs: int = 50,
@@ -281,6 +504,13 @@ class NLEEstimator:
               reference_times: torch.Tensor | None = None,
               spline_clamp_bounds: tuple[float | None, float | None] | None = (0.0, None),
               training_data_cache_path: PathLike | None = None,
+              step_sampling: Literal["uniform", "log_uniform", "log_continuous"] = "uniform",
+              vectorized_generation: bool = False,
+              vectorized_batch_size: int = 32768,
+              halve_lr_every: int = 0,
+              checkpoint_selection: Literal["best_val", "last", "average_last"] = "best_val",
+              average_last_k: int = 4,
+              ref_noise_scale: Literal["absolute", "std"] = "absolute",
               ) -> 'NLEEstimator':
         """
         Train the NLE estimator.
@@ -340,6 +570,14 @@ class NLEEstimator:
         self.conditions_on_n_steps = max_n_steps is not None
         if max_n_steps is not None and max_n_steps < 1:
             raise ValueError("max_n_steps must be positive when specified.")
+        if halve_lr_every < 0:
+            raise ValueError("halve_lr_every must be nonnegative.")
+        if checkpoint_selection not in {"best_val", "last", "average_last"}:
+            raise ValueError(
+                "checkpoint_selection must be 'best_val', 'last', or 'average_last'."
+            )
+        if average_last_k < 1:
+            raise ValueError("average_last_k must be positive.")
 
         start_time = time.time()
         xt_data = None
@@ -389,16 +627,29 @@ class NLEEstimator:
                 xt_data = xt_data.to(self.device)
                 ctx_data = ctx_data.to(self.device)
 
+        scale_source = x_obs if x_obs is not None else x_ref
+        resolved_ref_noise = self._resolve_ref_noise(
+            ref_noize,
+            reference_states=scale_source,
+            ref_noise_scale=ref_noise_scale,
+            dtype=x_ref.dtype,
+            device=x_ref.device,
+        )
+
         if xt_data is None or ctx_data is None:
             xt_data, ctx_data = self.generate_training_data(
                 n_params,
                 x_ref,
-                ref_noize,
+                resolved_ref_noise,
                 max_n_steps,
                 samples_per_theta=samples_per_theta,
                 state_clamp_bounds=state_clamp_bounds,
                 noisy_init_strategy=noisy_init_strategy,
                 max_noisy_init_attempts=max_noisy_init_attempts,
+                step_sampling=step_sampling,
+                vectorized=vectorized_generation,
+                vectorized_batch_size=vectorized_batch_size,
+                ref_noise_scale="absolute",
             )
             if training_data_cache_path is not None:
                 training_data_cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,7 +676,15 @@ class NLEEstimator:
         # Train NLE
         print("Training NLE estimator...")
         start_time = time.time()
-        
+
+        if self.target_transform == "asinh":
+            self._fit_target_transform(xt_data)
+            train_xt = self._apply_target_transform(xt_data)
+            nn_kwargs = {"z_score_x": "none", "z_score_theta": "independent"}
+        else:
+            train_xt = xt_data
+            nn_kwargs = {}
+
         inf = SNLE(
             prior=context_prior,
             density_estimator=likelihood_nn(
@@ -433,19 +692,50 @@ class NLEEstimator:
                 hidden_features=self.hidden_features,
                 num_transforms=self.num_transforms,
                 num_bins=self.num_bins,
+                **nn_kwargs,
             ),
             device=self.device,
             show_progress_bars=True
         )
         
-        self.estimator = inf.append_simulations(
-            theta=ctx_data, x=xt_data
-        ).train(
+        inf.append_simulations(theta=ctx_data, x=train_xt)
+        trailing_states: deque[dict[str, torch.Tensor]] = deque(maxlen=average_last_k)
+        if halve_lr_every > 0 or checkpoint_selection == "average_last":
+            orig_converged = inf._converged
+
+            def _wrapped_converged(epoch: int, stop_after: int) -> bool:
+                if checkpoint_selection == "average_last" and inf._neural_net is not None:
+                    trailing_states.append(
+                        {k: v.detach().cpu().clone() for k, v in inf._neural_net.state_dict().items()}
+                    )
+                if halve_lr_every > 0 and epoch > 0 and epoch % halve_lr_every == 0:
+                    for group in inf.optimizer.param_groups:
+                        group["lr"] *= 0.5
+                return orig_converged(epoch, stop_after)
+
+            inf._converged = _wrapped_converged
+
+        best_estimator = inf.train(
             training_batch_size=batch_size,
             learning_rate=lr,
             stop_after_epochs=stop_after_epochs,
             max_num_epochs=epochs
         )
+        if checkpoint_selection == "best_val":
+            self.estimator = best_estimator
+        elif checkpoint_selection == "last":
+            self.estimator = inf._neural_net
+        else:
+            if trailing_states:
+                averaged: dict[str, torch.Tensor] = {}
+                for key, val in trailing_states[-1].items():
+                    if val.is_floating_point():
+                        averaged[key] = sum(s[key] for s in trailing_states) / len(trailing_states)
+                    else:
+                        averaged[key] = val.clone()
+                inf._neural_net.load_state_dict(averaged)
+            self.estimator = inf._neural_net
+        self.last_learning_rate = float(inf.optimizer.param_groups[0]["lr"])
         
         self.estimator.eval()
         print(f"\nNLE training took {time.time() - start_time:.2f}s")
@@ -454,7 +744,8 @@ class NLEEstimator:
             self.save_model(
                 self.model_cache_path,
                 n_params=n_params,
-                ref_noize=ref_noize,
+                ref_noize=resolved_ref_noise,
+                ref_noise_scale=ref_noise_scale,
                 max_n_steps=max_n_steps,
                 max_num_epochs=epochs,
                 stop_after_epochs=stop_after_epochs,
@@ -471,7 +762,8 @@ class NLEEstimator:
             self,
             model_path: PathLike,
             n_params: int | None = None,
-            ref_noize: float | None = None,
+            ref_noize: RefNoiseLike | None = None,
+            ref_noise_scale: Literal["absolute", "std"] = "absolute",
             max_n_steps: int | None = None,
             max_num_epochs: int | None = None,
             stop_after_epochs: int | None = None,
@@ -482,6 +774,17 @@ class NLEEstimator:
             max_noisy_init_attempts: int = 1000) -> None:
         if self.estimator is None:
             raise ValueError("No trained estimator is available to save.")
+
+        if isinstance(ref_noize, torch.Tensor):
+            saved_ref_noize: float | list[float] | None = (
+                float(ref_noize.item())
+                if ref_noize.ndim == 0
+                else ref_noize.detach().cpu().tolist()
+            )
+        elif ref_noize is None or isinstance(ref_noize, (int, float)):
+            saved_ref_noize = ref_noize
+        else:
+            saved_ref_noize = [float(v) for v in ref_noize]
 
         model_path = Path(model_path)
         model_path.parent.mkdir(parents=True, exist_ok=True)
@@ -496,8 +799,21 @@ class NLEEstimator:
                     "hidden_features": self.hidden_features,
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
+                    "use_fixed_shape_spline": self.use_fixed_shape_spline,
+                    "target_transform": self.target_transform,
+                    "target_transform_center": (
+                        self.target_transform_center.detach().cpu()
+                        if self.target_transform_center is not None
+                        else None
+                    ),
+                    "target_transform_scale": (
+                        self.target_transform_scale.detach().cpu()
+                        if self.target_transform_scale is not None
+                        else None
+                    ),
                     "n_params": n_params,
-                    "ref_noize": ref_noize,
+                    "ref_noize": saved_ref_noize,
+                    "ref_noise_scale": ref_noise_scale,
                     "max_n_steps": max_n_steps,
                     "max_num_epochs": max_num_epochs,
                     "stop_after_epochs": stop_after_epochs,
@@ -518,6 +834,18 @@ class NLEEstimator:
                     "hidden_features": self.hidden_features,
                     "num_transforms": self.num_transforms,
                     "num_bins": self.num_bins,
+                    "use_fixed_shape_spline": self.use_fixed_shape_spline,
+                    "target_transform": self.target_transform,
+                    "target_transform_center": (
+                        self.target_transform_center.detach().cpu()
+                        if self.target_transform_center is not None
+                        else None
+                    ),
+                    "target_transform_scale": (
+                        self.target_transform_scale.detach().cpu()
+                        if self.target_transform_scale is not None
+                        else None
+                    ),
                 },
                 "xt_data": getattr(self, "xt_data", None),
                 "ctx_data": getattr(self, "ctx_data", None),
@@ -543,6 +871,13 @@ class NLEEstimator:
             self.num_transforms = metadata["num_transforms"]
         if "num_bins" in metadata:
             self.num_bins = metadata["num_bins"]
+        if "use_fixed_shape_spline" in metadata:
+            self.use_fixed_shape_spline = bool(metadata["use_fixed_shape_spline"])
+        self.target_transform = metadata.get("target_transform", "none")
+        center = metadata.get("target_transform_center")
+        scale = metadata.get("target_transform_scale")
+        self.target_transform_center = center.to(self.device) if center is not None else None
+        self.target_transform_scale = scale.to(self.device) if scale is not None else None
         self.cached_member_variables = cache.get("member_variables", {})
         self.xt_data = cache.get("xt_data")
         self.ctx_data = cache.get("ctx_data")
@@ -691,6 +1026,42 @@ class NLEEstimator:
         n_steps_tensor = torch.broadcast_to(n_steps_tensor, batch_shape)
         return torch.cat([context, n_steps_tensor.unsqueeze(-1)], dim=-1)
 
+    def _fit_target_transform(self, target: torch.Tensor) -> None:
+        """Fit per-dimension robust median and 68%-interval half-width for asinh compression."""
+        med = target.median(dim=0).values
+        q_lo = torch.quantile(target, 0.15865525, dim=0)
+        q_hi = torch.quantile(target, 0.84134475, dim=0)
+        scale = ((q_hi - q_lo) * 0.5).clamp_min(1e-4)
+        self.target_transform_center = med.detach().to(self.device)
+        self.target_transform_scale = scale.detach().to(self.device)
+
+    def _apply_target_transform(self, target: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return target
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=target.device, dtype=target.dtype)
+        scale = self.target_transform_scale.to(device=target.device, dtype=target.dtype)
+        return torch.asinh((target - center) / scale)
+
+    def _invert_target_transform(self, transformed: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return transformed
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=transformed.device, dtype=transformed.dtype)
+        scale = self.target_transform_scale.to(device=transformed.device, dtype=transformed.dtype)
+        return center + scale * torch.sinh(transformed)
+
+    def _target_transform_log_abs_det_jacobian(self, target: torch.Tensor) -> torch.Tensor:
+        if self.target_transform == "none":
+            return torch.zeros(target.shape[:-1], device=target.device, dtype=target.dtype)
+        if self.target_transform_center is None or self.target_transform_scale is None:
+            raise ValueError("asinh target_transform parameters have not been fitted.")
+        center = self.target_transform_center.to(device=target.device, dtype=target.dtype)
+        scale = self.target_transform_scale.to(device=target.device, dtype=target.dtype)
+        return -0.5 * torch.log(scale.square() + (target - center).square()).sum(dim=-1)
+
     def transition_log_prob(
             self,
             x_next: torch.Tensor,
@@ -710,11 +1081,16 @@ class NLEEstimator:
             raise ValueError("No trained estimator is available.")
         context = self._build_transition_context(theta, x_prev, n_steps)
         target = self._x_next_to_target(x_prev=x_prev, x_next=x_next, n_steps=n_steps)
-        log_prob = self.estimator.log_prob(target.unsqueeze(0), condition=context)
-        if self.target_type == "scaled_dx" and include_jacobian:
-            D = x_next.shape[-1]
-            scale = self._target_scale(n_steps, dtype=x_next.dtype, device=x_next.device).squeeze(-1)
-            log_prob = log_prob - D * torch.log(scale)
+        estimator_target = self._apply_target_transform(target)
+        with use_fixed_shape_spline_context(self.use_fixed_shape_spline):
+            log_prob = self.estimator.log_prob(estimator_target.unsqueeze(0), condition=context)
+        if include_jacobian:
+            if self.target_transform != "none":
+                log_prob = log_prob + self._target_transform_log_abs_det_jacobian(target)
+            if self.target_type == "scaled_dx":
+                D = x_next.shape[-1]
+                scale = self._target_scale(n_steps, dtype=x_next.dtype, device=x_next.device).squeeze(-1)
+                log_prob = log_prob - D * torch.log(scale)
         return log_prob
 
     def sample_transition(
@@ -728,4 +1104,5 @@ class NLEEstimator:
             raise ValueError("No trained estimator is available.")
         context = self._build_transition_context(theta, x_prev, n_steps)
         target_sample = self.estimator.sample((1,), condition=context)[0]
+        target_sample = self._invert_target_transform(target_sample)
         return self._target_to_x_next(x_prev=x_prev, target_sample=target_sample, n_steps=n_steps)
