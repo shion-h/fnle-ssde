@@ -81,8 +81,7 @@ class TestFNLEImprovements(unittest.TestCase):
             max_n_steps=100,
             samples_per_theta=1,
             step_sampling="log_continuous",
-            vectorized=True,
-            vectorized_batch_size=128,
+            generation_batch_size=128,
         )
         self.assertEqual(xt.shape, (256, 2))
         self.assertEqual(ctx.shape, (256, 6 + 2 + 1))
@@ -93,6 +92,51 @@ class TestFNLEImprovements(unittest.TestCase):
         self.assertLessEqual(float(steps.max()), 100.0)
         # Log-continuous must produce non-integer fractional step counts
         self.assertTrue(torch.any((steps - steps.floor()) > 1e-3))
+
+        # Every transition draws an independent theta even when samples_per_theta > 1
+        # and generation_batch_size does not divide samples_per_theta.
+        xt_m, ctx_m = nle.generate_training_data(
+            n_params=11,
+            x_ref=x_ref,
+            ref_noize=0.05,
+            max_n_steps=20,
+            samples_per_theta=3,
+            step_sampling="log_continuous",
+            generation_batch_size=10,
+        )
+        self.assertEqual(xt_m.shape, (33, 2))
+        thetas = ctx_m[:, :6]
+        self.assertEqual(torch.unique(thetas, dim=0).shape[0], 33)
+
+    def test_exact_transition_ou_uses_analytic_batch_transition(self):
+        from fnle_ssde.dynamics import ExactTransitionOUDynamics
+
+        torch.manual_seed(0)
+        dyn = ExactTransitionOUDynamics(dt=0.01, device="cpu")
+        called = {"count": 0}
+        orig_sample = dyn.sample_transition
+
+        def wrapped_sample(theta, y_prev, delta, *, generator=None):
+            called["count"] += 1
+            return orig_sample(theta, y_prev, delta, generator=generator)
+
+        dyn.sample_transition = wrapped_sample
+        nle = NLEEstimator(dyn, device="cpu", target_type="scaled_dx")
+        nle.conditions_on_n_steps = True
+        x_ref = torch.linspace(-0.5, 0.5, 10).unsqueeze(-1)
+        xt, ctx = nle.generate_training_data(
+            n_params=100,
+            x_ref=x_ref,
+            ref_noize=0.1,
+            max_n_steps=50,
+            samples_per_theta=1,
+            step_sampling="log_continuous",
+            generation_batch_size=64,
+        )
+        self.assertEqual(xt.shape, (100, 1))
+        self.assertEqual(ctx.shape, (100, 3 + 1 + 1))
+        self.assertEqual(called["count"], 2)  # 64 + 36 -> 2 chunks
+        self.assertTrue(torch.isfinite(xt).all())
 
     def test_asinh_target_transform_jacobian_and_save_load(self):
         torch.manual_seed(0)
@@ -133,7 +177,7 @@ class TestFNLEImprovements(unittest.TestCase):
             nle_tr.train(
                 x_ref=x_ref, n_params=64, ref_noize=0.05, max_n_steps=20,
                 samples_per_theta=1, batch_size=32, lr=1e-3, epochs=2,
-                step_sampling="log_continuous", vectorized_generation=True,
+                step_sampling="log_continuous",
             )
             reloaded = NLEEstimator(dyn, device="cpu", model_cache_path=ckpt)
             self.assertEqual(reloaded.target_transform, "asinh")
@@ -160,7 +204,7 @@ class TestFNLEImprovements(unittest.TestCase):
             x_ref=x_ref, n_params=64, ref_noize=0.1, max_n_steps=20,
             samples_per_theta=1, batch_size=32, lr=1e-3, epochs=4,
             stop_after_epochs=10, step_sampling="log_continuous",
-            vectorized_generation=True, halve_lr_every=2,
+            halve_lr_every=2,
             checkpoint_selection="average_last", average_last_k=2,
         )
         # Epochs 2 and 4 halve the LR -> 1e-3 * 0.25 = 2.5e-4
@@ -256,7 +300,7 @@ class TestFNLEImprovements(unittest.TestCase):
                 device=x_obs.device,
             )
 
-        # Both vectorized and non-vectorized generation work with ref_noise_scale='std'
+        # Batch generation works with ref_noise_scale='std'
         torch.manual_seed(0)
         xt_v, ctx_v = nle.generate_training_data(
             n_params=128,
@@ -265,24 +309,11 @@ class TestFNLEImprovements(unittest.TestCase):
             max_n_steps=5,
             samples_per_theta=1,
             step_sampling="log_continuous",
-            vectorized=True,
             ref_noise_scale="std",
         )
         self.assertEqual(xt_v.shape, (128, 2))
         self.assertTrue(torch.isfinite(xt_v).all())
         self.assertTrue(torch.isfinite(ctx_v).all())
-
-        xt_s, ctx_s = nle.generate_training_data(
-            n_params=8,
-            x_ref=x_obs,
-            ref_noize=0.32,
-            max_n_steps=5,
-            samples_per_theta=1,
-            vectorized=False,
-            ref_noise_scale="std",
-        )
-        self.assertEqual(xt_s.shape, (8, 2))
-        self.assertTrue(torch.isfinite(xt_s).all())
 
         # train() with x_obs + ref_noise_scale='std' saves resolved vector in metadata
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -314,7 +345,6 @@ class TestFNLEImprovements(unittest.TestCase):
                 epochs=2,
                 stop_after_epochs=5,
                 step_sampling="log_continuous",
-                vectorized_generation=True,
             )
             saved = torch.load(cache_path, map_location="cpu", weights_only=False)
             self.assertEqual(saved["metadata"]["ref_noise_scale"], "std")
